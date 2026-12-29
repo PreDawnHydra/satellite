@@ -79,7 +79,8 @@ return function(S)
     end
     VotVMPStage_Apply(h, bytes, #bytes, true)
   end
-  function W.call(h, fn, params) VotVMPStage_Call(h, fn, params) end
+  function W.call(h, fn, params, visitor) VotVMPStage_Call(h, fn, params, visitor == true) end
+  function W.set_flag(h, name, on) for _, names in pairs(T.stage_told) do for _, n in ipairs(names) do if n == name then VotVMPStage_SetFlag(h, name, on) end end end end
 
   -------------------------------------------------------------------------------------------------------------
   -- Sounds and flashes made by what this copy runs, for the others
@@ -167,11 +168,39 @@ return function(S)
     -- part of an event: it starts at the player picked
     if o.owner == S.my_id then
       VotVMPStage_Bypass(true); U.try("start", VotVMPStage_Call, h, "runTrigger", params); VotVMPStage_Bypass(false)
-    else M.core.send(o.owner, string.pack("<BI4s2s2", St.CALL, o.id, "runTrigger", params), true) end
+    else M.core.send(o.owner, St.call_message(o.id, o.owner, "runTrigger", params), true) end
   end
   function handle.cue(_, kind, path, x, y, z, a, b, c, volume, pitch, far)
     local d = string.pack("<BBffffffffs2s2", St.CUE, tonumber(kind), tonumber(x), tonumber(y), tonumber(z), tonumber(a), tonumber(b), tonumber(c), tonumber(volume), tonumber(pitch), path, far)
     if keeping then S.to_level(d) else S.to_keeper(d) end
+  end
+  -- A sound that is part of something was started or stopped here.
+  function handle.part(_, h, which, name, value)
+    local o = M.core.by_h[tonumber(h)]
+    if tonumber(h) ~= 0 and not o then return end
+    local d = string.pack("<BI4Bs2f", St.PART, o and o.id or 0, tonumber(which), name, tonumber(value))
+    if keeping then S.to_level(d) else S.to_keeper(d) end
+  end
+  local function play_part(d)
+    local ok, _, id, which, name, value = pcall(string.unpack, "<BI4Bs2f", d)
+    local o = ok and id ~= 0 and M.core.items[id]
+    if not ok or value ~= value or id ~= 0 and not (o and o.h and o.owner ~= S.my_id) then return end
+    VotVMPStage_Part(o and o.h or 0, which, name, value)
+  end
+  -- Switches others may turn on something this copy only shows (T.stage_told): tell its owner.
+  local told_at, telling = 0, {}
+  local function tell_switches(now)
+    if now - told_at < 250 then return end
+    told_at = now
+    for _, o in pairs(M.core.items) do
+      for _, name in ipairs(o.h and o.owner ~= S.my_id and T.stage_told[short(o.class)] or {}) do
+        local here, there = VotVMPStage_Flag(o.h, name)
+        local key = o.id .. name
+        if here == there then telling[key] = nil
+        elseif not telling[key] then telling[key] = now; M.core:touched(o.h, "set " .. name, here and "1" or "0", now)
+        elseif now - telling[key] > 3000 then VotVMPStage_SetFlag(o.h, name, there); telling[key] = nil end       -- it was not taken up
+      end
+    end
   end
   function handle.loop(_, class, fn) U.log("stage: %s kept calling %s and was cut short", class, fn) end
   function handle.out(_, class) if S.life then S.life.strike(short(class)) end end
@@ -250,6 +279,7 @@ return function(S)
     VotVMPStage_On(true, host and "" or table.concat(T.stage_host_only, ","), table.concat(Aware, ","), host)
     map_of_core, asked_at, ready = map, now, host
     VotVMPStage_KeepPlaying(true)
+    VotVMPStage_OwnUse(T.stage_own_use)
     M.level_path = gm:GetFullName():match("%S+$"):match("^(.*[%.:])[^%.:]+$")
     M.core = St.new({ host = host, me = S.my_id, world = W, send = send, living = living, place = place, loyal = loyal, device = function(class) return matches(short(class), T.stage_devices) end, log = U.log, serial = math.random(0, 0xFFFFFF) })
     take_over_functions(host)
@@ -311,6 +341,12 @@ return function(S)
     client = function(data) if M.core then U.try("cue", play, data) end end,
   }
 
+  messages[St.PART] = {
+    world = true,
+    host = function(_, player, data) if M.core and #data < 600 then S.to_level(data, player.id); U.try("part", play_part, data) end end,
+    client = function(data) if M.core then U.try("part", play_part, data) end end,
+  }
+
   S.add_feature({
     name = "stage",
     messages = messages,
@@ -339,6 +375,7 @@ return function(S)
       end
       if keeping then crowd() end
       M.core:update(now)
+      tell_switches(now)
     end,
   })
   return M

@@ -22,7 +22,8 @@ local function game()
   function w.set_pose(h, p) local a = g.actors[h]; assert(a.husk, "a real one is never moved from outside"); a.pose = { table.unpack(p) } end
   function w.export(h, full) local a = g.actors[h]; if full or a.dirty then a.dirty = false; return a.state end return "" end
   function w.apply(h, bytes) local a = g.actors[h]; a.state = bytes end
-  function w.call(h, fn, params) g.calls[#g.calls + 1] = { h = h, fn = fn, params = params, real = not g.actors[h].husk } end
+  function w.call(h, fn, params, visitor) g.calls[#g.calls + 1] = { h = h, fn = fn, params = params, real = not g.actors[h].husk, visitor = visitor } end
+  function w.set_flag(h, name, on) g.actors[h][name] = on end
   g.w = w
   return g
 end
@@ -145,6 +146,9 @@ end)
 test("whoever hurts it gets its attention, and keeps it for a while; the blow lands first", function()
   local s, o = hunt({ { 1000, 0, 0 }, { 9000, 0, 0 }, { 2500, 0, 0 } })
   s.cores[3]:touched(s.cores[3].items[o.id].h, "addDamage", "damage=5", s.now); s.run(400); assert(o.owner == 1 and #s.games[1].calls == 1 and s.games[1].calls[1].real)
+  assert(s.games[1].calls[1].visitor, "the owner's copy must know that somebody else did it: no screen may open there")
+  s.cores[3]:touched(s.cores[3].items[o.id].h, "set leaveSoon", "1", s.now); s.run(400)
+  assert(s.games[1].actors[o.h].leaveSoon == true and #s.games[1].calls == 1, "a switch turned by somebody else does not reach the owner")
   s.run(1500); assert(o.owner == 3, "should be angry"); s.run(5000); assert(o.owner == 3, "forgot too soon"); s.run(20000); assert(o.owner == 1, "back to the nearer one in the end"); s.check(1)
 end)
 test("the host hurting a joined player's creature works the same way", function()
@@ -160,7 +164,7 @@ end)
 test("helpers follow whoever told them something last, never the nearest", function()
   local s = session(3, 40); s.places = { { 3000, 0, 0 }, { 10, 0, 0 }, { 9000, 0, 0 } }; local o = s.appear(1, HELPER, true, false); s.games[1].actors[o.h].walks = false
   s.run(15000); assert(o.owner == 1); s.cores[3]:touched(s.cores[3].items[o.id].h, "actionOptionIndex", "index=2", s.now); s.run(500)
-  assert(o.owner == 3); assert(#s.games[3].calls == 1 and s.games[3].calls[1].real, "carried out by the one who asked"); assert(#s.games[1].calls == 0); s.check(1)
+  assert(o.owner == 3); assert(#s.games[3].calls == 1 and s.games[3].calls[1].real, "carried out by the one who asked"); assert(not s.games[3].calls[1].visitor, "their own doing: screens open here"); assert(#s.games[1].calls == 0); s.check(1)
 end)
 test("a device in the level belongs to whoever used it last, and is never made anew", function()
   local s = session(3); s.extra = true; local PUZZLE = "/Game/objects/puzzle.puzzle_C"

@@ -408,6 +408,13 @@ function M.join_server(e)
   end)
 end
 
+local function do_join()
+  local e = M.selected and Servers.list[M.selected]
+  if not e then status(#Servers.list == 0 and "Add a server first." or "Select a server first."); return end
+  save_name()
+  M.join_server(e)
+end
+
 -- The dimmed background with a window of the game's own look in the middle -> its canvas, its heading
 local function framed(tree, root, slots, width, height, heading)
   -- Dim everything behind the window, the same way the game's own menu windows do (black at half strength).
@@ -644,13 +651,6 @@ if S.skins then
 end
 
 function M.toggle() if M.open then M.close() else M.show() end end
-
-local function do_join()
-  local e = M.selected and Servers.list[M.selected]
-  if not e then status(#Servers.list == 0 and "Add a server first." or "Select a server first."); return end
-  save_name()
-  M.join_server(e)
-end
 
 ---------------------------------------------------------------------------------------------------------------
 -- The "Multiplayer" entry in the game's own button column

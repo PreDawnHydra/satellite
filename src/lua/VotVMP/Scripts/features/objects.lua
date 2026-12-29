@@ -136,6 +136,24 @@ return function(S)
     local _, text = VotVMPObj_GetContents(h)
     return text
   end
+  -- The container this player has open is within reach, wherever it is (for a moment longer too: the last change is seen after
+  -- the window closes). So is the storage of something that is itself close by (T.container_of).
+  local open_h, open_till = nil, 0
+  local function note_open(now)
+    local gm = G.gamemode()
+    local ui = U.valid(gm) and gm.propInventory
+    if U.valid(ui) and ui:IsVisible() and U.valid(ui.as_prop) then
+      open_h, open_till = VotVMPObj_FromAddress(ui.as_prop:GetAddress()), now + 3000
+    end
+  end
+  function W.box_at(h)
+    if h == open_h and U.now_ms() < open_till then return M.core.player end
+    local holder = known[h] and T.container_of[known[h].class]
+    local a = holder and G.gamemode()[holder]
+    if not U.valid(a) then return nil end
+    local l = a:K2_GetActorLocation()
+    return { l.X, l.Y, l.Z }
+  end
   function W.set_box(h, items)
     VotVMPObj_SetContents(h, Box.build(ITEMS, items))
     -- a player who has this container open sees the change at once
@@ -199,6 +217,12 @@ return function(S)
   end
   function W.destroy(h) if known[h] and known[h].fixed then return end known[h], fill[h] = nil, nil; VotVMPObj_Destroy(h) end
   function W.player() return G.my_place() end
+  function W.looked_at()
+    local p = G.local_player()
+    local a = p and p.lookAtActor
+    local h = U.valid(a) and VotVMPObj_FromAddress(a:GetAddress()) or 0
+    return h ~= 0 and h or nil
+  end
   function W.held()
     local p, t = G.local_player(), {}
     -- what is dragged along, and the vehicle under the player
@@ -310,6 +334,7 @@ return function(S)
         if map ~= "" and S.keeper(map) then start(now, map) end
         return
       end
+      U.try("open container", note_open, now)
       for h, contents in pairs(fill) do
         local index = VotVMPObj_GetContents(h)
         if not index then fill[h] = nil

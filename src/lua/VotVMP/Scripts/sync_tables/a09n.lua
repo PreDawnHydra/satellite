@@ -58,6 +58,8 @@ return {
   container_stack_player_index = 0,
   saved_object_struct = "struct_save",
   container_class = "/Game/objects/prop_container.prop_container_C",
+  -- Storage that lies somewhere out of the world, and what in the game mode it is the storage of.
+  container_of = { ["/Game/objects/prop_inventoryContainer_drone.prop_inventoryContainer_drone_C"] = "drone" },
   -- Letting go of the use key: makes the player drop what they are dragging.
   use_release_event = "InpActEvt_use_K2Node_InputActionEvent_41",
   -- Fixtures whose record holds where something is along its way rather than a state others can take over.
@@ -153,6 +155,10 @@ return {
   stage_echo = { "^explosion", "^arirGun_shoot" },                     -- over at once; every copy runs it for its own player
   stage_devices = { "^transformerMGPanel" },          -- puzzles laid out by chance on each copy: run by whoever used them last
   stage_deep = { "transformerMGPanel_C" },
+  -- What a player does with them for themself: looking into its inventory (choice 4) and putting something in. Runs on that
+  -- player's copy; the inventory itself is shared like any container.
+  stage_own_use = "drone_C:actionOptionIndex=4,drone_C:playerUsedOn",
+  stage_told = { drone_C = { "leaveAfter5min" } },   -- switches on them that others set directly
   stage_standing = { "drone_C", "stepper_C", "transformerMGPanel_C" },
   nudged = { { class = "windturbine_C", fields = { "rot", "targetRot", "headRotation", "bladesMomentum", "mult" } } },     -- features/nudge.lua       -- not creatures, but they travel by themselves
   -- Belongs to one player's own body or screen, or is synced elsewhere.

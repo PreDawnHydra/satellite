@@ -49,6 +49,9 @@ instead of shipping a LogicMod pak. Game logic for milestone 1 lives in Lua; the
 A feature is not reported as working until tests that could have failed have passed (see below for the two kinds).
 
 - Offline: `scripts/test-lua.sh` runs `tests/lua/test_*.lua` in a plain Lua 5.4 built from the UE4SS source tree.
+  `test_globals.lua` fails when any file uses a name that does not exist (a local function used above its definition is one: that broke the
+  Join button in 0.10.1), `test_menu.lua` builds the whole window from stand-in widgets and presses every button like a mouse. In live tests
+  press buttons with `M.press(label)`; calling `M.join_server` directly skips the button.
   It covers the pure data code (`gvas.lua`, `player_bundle.lua`) against saves written by the game
   (`tests/fixtures/`), including damaged and hostile input. Set `VOTVMP_REAL_SAVES="a.sav;b.sav"` to run the generic
   checks on real saves too (read-only). When changing that code, also break it on purpose once and see a test fail.
@@ -354,8 +357,18 @@ their PC (2026-12-27, it took a hard stop): these copies run with the soft point
   platform and load; elsewhere it does not run at all. An idle platform is held still, on its springs it sinks differently on every copy.
 - Knocks only do damage on the copy that moves a thing (`VotVMPObj_Follow` sets `canHit_0`); on the others it is pushed through its neighbours.
 - What others show of riders comes about 100 ms late, so it is shifted by how far the platform went since (`shift`).
-- `tests/live/lift_run.sh <copy that presses>` measures a loaded trip on both copies, `ride.sh` with a rider who carries something;
+- `tests/live/lift_run.sh <copy that presses>` measures a loaded trip on both copies, `lift_ride.sh` with a rider who carries something;
   `test_objects.lua` "a lift". `tests/live/really_different.sh <copies>` lists only what is more than 1 cm apart.
+
+## Heaps and tables (object_core.lua)
+
+- What another player moves has no weight here and gives way to nothing: it pressed what lay there into the table top, and that fell out below when
+  its own physics came back. So whatever lies within `AROUND` of it is held still until the other player is done (`hold_around`). What still jumps
+  when it is let go, touched by nobody here, is put back and stays held until the local player comes near (`quiet`).
+- The game lets nobody grab a thing without physics, so what the local player looks at is never held.
+- `tests/live/stack.lua` stacks things as a player does, `through.lua` reports what goes through the top instead of over the edge. Shared numbers
+  differ from run to run: find the table by its place. Before: about half of the things fell with two copies on a poor connection, none alone.
+- `tests/live/drivebox.lua` puts a drive in a box with a left click. The game takes only drives with data on them and says nothing about empty ones.
 
 ## Losing the host
 

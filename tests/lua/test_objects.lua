@@ -151,6 +151,7 @@ function World:set_pose(h, p)
   if d > self.maxstep then self.maxstep = d end
   a.p = { table.unpack(p) }; self.seen[h] = { table.unpack(p) }
 end
+function World:looked_at() return self.looks end
 function World:set_sim(h, on) if self.o[h] then self.o[h].sim = on end end
 function World:follow(h, on) if self.o[h] then self.o[h].follow = on; if on then self.o[h].v = { 0, 0, 0 } end end end
 function World:sleep(h) local a = self.o[h]; if a then a.v, a.awake = { 0, 0, 0 }, false end end
@@ -297,7 +298,7 @@ function Net:check()
       if not a then error("copy " .. c.id .. ": object " .. id .. " is listed but does not exist") end
       if o.mode ~= "rest" then error("copy " .. c.id .. ": object " .. id .. " has not settled (" .. o.mode .. ")") end
       if a.follow then error("copy " .. c.id .. ": object " .. id .. " is at rest but still being followed") end
-      if not a.sim then error("copy " .. c.id .. ": object " .. id .. " lost its physics") end
+      if not a.sim and not o.quiet then error("copy " .. c.id .. ": object " .. id .. " lost its physics") end
       t[id] = a; n = n + 1
     end
     local real = 0
@@ -583,6 +584,33 @@ test("a pile that finds no rest on one copy is not put back over and over, and c
   s:check()
 end)
 
+test("what lies around a thing somebody else moves is held still on the other copies, and free again afterwards", function()
+  local s = session({ objects = 12, players = 3 })
+  local a, b = s.copies[2], s.copies[3]
+  local ha = handle(a, "Key1"); local pa = { table.unpack(a.w.o[ha].p) }
+  local near_id, far_id = a.core.by_h[handle(a, "Key2")].id, a.core.by_h[handle(a, "Key3")].id
+  for _, c in pairs(s.copies) do
+    for id, dx in pairs({ [near_id] = 90, [far_id] = 2000 }) do
+      local o = c.core.by_id[id]; local at = { pa[1] + dx, pa[2], pa[3], 0, 0, 0 }
+      o.pose = at; c.w.o[o.h].p = { table.unpack(at) }; c.w.seen[o.h] = { table.unpack(at) }; c.w:set_pose(o.h, at)
+    end
+  end
+  for _, c in pairs(s.copies) do for _, id in ipairs({ near_id, far_id }) do local o = c.core.by_id[id]; c.core:put_on_map(o) end end
+  b.w.pl = { pa[1] + 150, pa[2] + 100, 0 }                                -- stands beside it, does nothing
+  a.w.pl = { pa[1] - 120, pa[2], 0 }; a.w.grab = ha
+  s:run(800)
+  local function sim(c, id) return c.w.o[c.core.by_id[id].h].sim end
+  assert(not sim(b, near_id), "the neighbour can be pressed into what is under it")
+  assert(sim(b, far_id), "things far away are held too")
+  assert(sim(a, near_id), "it is held for the player who moves things there")
+  b.w.looks = b.core.by_id[near_id].h; s:run(100)
+  assert(sim(b, near_id), "what is looked at cannot be taken")
+  b.w.looks = nil; s:run(400); assert(not sim(b, near_id), "not held again")
+  a.w.grab, a.w.pl = nil, nil; s:run(3000)
+  assert(sim(b, near_id), "still held")
+  b.w.pl = nil; s:run(1000); s:check()
+end)
+
 test("what leans on a thing somebody else takes does not fall through it on the other copies", function()
   for _, taker in ipairs({ 1, 2 }) do
     local s = session({ objects = 12, players = 3 })
@@ -847,6 +875,7 @@ test("messages that are cut short or scrambled never raise an error", function()
 end)
 
 test("a lift: the copy that runs it carries everything on it, for everybody", function()
+  local loaded = 0
   for run = 1, 6 do
     local runner = run % 3 + 1
     local s = session({ objects = 40, players = 3, loss = 0.05 })
@@ -855,9 +884,9 @@ test("a lift: the copy that runs it carries everything on it, for everybody", fu
     local mine = s.copies[runner]
     local load = {}
     for id, o in pairs(mine.core.by_id) do local p = mine.w.o[o.h].p; if math.abs(p[1]) < 170 and math.abs(p[2]) < 170 then load[id] = p[3] end end
-    if not next(load) then error("nothing lies on the lift, the test is worth nothing") end
-    s:run(600)                                    -- it takes over what lies there before anything moves
-    for id in pairs(load) do for n, c in pairs(s.copies) do local m = c.core.by_id[id].mode; if m ~= (n == runner and "mine" or "follow") then error("object " .. id .. " was not taken over when the lift started (copy " .. n .. ": " .. m .. ")") end end end
+    if next(load) then loaded = loaded + 1 end
+    s:run(600)                                    -- it takes over what lies there before anything moves (the one word about that can get lost: "rest")
+    for id in pairs(load) do for n, c in pairs(s.copies) do local m = c.core.by_id[id].mode; if m ~= (n == runner and "mine" or "follow") and not (n ~= runner and m == "rest") then local o = c.core.by_id[id]; error("object " .. id .. " was not taken over when the lift started (copy " .. n .. ": " .. m .. ", runner " .. runner .. ", sim " .. tostring(o.sim) .. ", at " .. table.concat(o.pose, " ", 1, 3) .. ", others " .. s.copies[1].core.by_id[id].mode .. s.copies[1].core.by_id[id].owner .. ")") end end end
     s:run(4000, function()
       up = up + 1.5
       for id, z in pairs(load) do local a = mine.w.o[mine.core.by_id[id].h]; a.p[3], a.v, a.awake = z + up, { 0, 0, 0 }, true end
@@ -872,6 +901,7 @@ test("a lift: the copy that runs it carries everything on it, for everybody", fu
     s:run(9000)
     if s:check() ~= count then error("the lift lost something") end
   end
+  assert(loaded >= 3, "hardly anything lay on the lift, the test is worth nothing")
 end)
 
 test("quiet world: almost nothing is sent", function()

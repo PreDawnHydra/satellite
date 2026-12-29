@@ -123,7 +123,9 @@ table), is "on the stage". One player's game runs it; for everybody else it is a
 switched off (`stage.cpp`), dressed and moved by the owner's reports. Ownership rules are in `stage_core.lua`.
 `NEW` (64), `GONE` (65), `STATE` (66, changed fields), `POSE` (67, unreliable, 20 a second), `OWNER` (68, host only, with a
 counter that marks reports of the owner before as old), `CALL` (69, a player touched a husk: the owner's copy runs it),
-`CUE` (71, a sound or flash), `READY` (72, asks for everything / marks its end). 70 is unused.
+`PART` (70, a sound that belongs to something was started or stopped), `CUE` (71, a sound or flash), `READY` (72, asks for everything / marks its end).
+- `CALL` names the player who did it: at the owner's, no screen opens and no hint shows for another player's doing. What a player does only
+  for themself (`stage_own_use`: looking into an inventory) runs on their own copy instead.
 - Chance and the calendar are rolled on the host only: the spawner classes in `stage_host_only` stand still on joined copies.
 - What the world starts goes to a living player by lot. A dead or leaving owner's creatures are handed on; a script cannot
   resume elsewhere, so it starts afresh there with the old values.

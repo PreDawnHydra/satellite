@@ -13,8 +13,9 @@
 --   spawn(class, husk, pose, bytes, scale) -> handle|nil   echo(class, pose, bytes, scale)   scale(h) -> {x, y, z}
 --     find(class, name, pose) -> handle|nil   (something already there)
 --   husk(h, on)   destroy(h)   pose(h) -> 9 numbers in a table|nil   set_pose(h, p)
---   export(h, full) -> bytes   apply(h, bytes)   call(h, fn, params)   clear_leftovers()
-local M = { NEW = 64, GONE = 65, STATE = 66, POSE = 67, OWNER = 68, CALL = 69, CUE = 71, READY = 72 }
+--   export(h, full) -> bytes   apply(h, bytes)   call(h, fn, params, visitor)   visitor: another player did it   clear_leftovers()
+--   set_flag(h, name, on)
+local M = { NEW = 64, GONE = 65, STATE = 66, POSE = 67, OWNER = 68, CALL = 69, PART = 70, CUE = 71, READY = 72 }
 local Core = {}
 Core.__index = Core
 
@@ -135,10 +136,18 @@ function Core:touched(h, fn, params, now)
   if now - (o.calls_at or -1e9) >= 1000 then o.calls_at, o.calls = now, 0 end
   o.calls = o.calls + 1
   if o.calls > CALLS_PER_SECOND then return end
-  local data = string.pack("<BI4s2s2", M.CALL, o.id, fn, params)
+  local data = M.call_message(o.id, self.me, fn, params)
   if not self.host then return self.send(nil, data, true) end
   local who = self:noticed(o, self.me, fn, now)
   if who == self.me then if o.h then self.w.call(o.h, fn, params) end else self.send(who, data, true) end
+end
+-- by: the player who did it. fn = "set <field>" with "1" or "0": a switch on it was turned there.
+function M.call_message(id, by, fn, params) return string.pack("<BI4Bs2s2", M.CALL, id, by, fn, params) end
+function Core:called(o, by, fn, params)
+  if not o.h then return end
+  local flag = fn:match("^set (%w+)$")
+  if flag then return self.w.set_flag(o.h, flag, params == "1") end
+  self.w.call(o.h, fn, params, by ~= self.me)
 end
 
 -------------------------------------------------------------------------------------------------------------------
@@ -332,11 +341,12 @@ function Core:receive(from, d, now)
       return
     end
     if kind == M.CALL then
-      local ok, _, _, fn, params = pcall(string.unpack, "<BI4s2s2", d)
+      local ok, _, _, by, fn, params = pcall(string.unpack, "<BI4Bs2s2", d)
       if not ok or not fn:match("^[%w_ ]+$") then return end
+      if self.host then by = from end
       local who = self.host and self:noticed(o, from, fn, now) or o.owner
-      if who == self.me then if o.h then self.w.call(o.h, fn, params) end
-      elseif self.host then self.send(who, d, true) end
+      if who == self.me then self:called(o, by, fn, params)
+      elseif self.host then self.send(who, M.call_message(o.id, by, fn, params), true) end
       return
     end
     if kind == M.OWNER then

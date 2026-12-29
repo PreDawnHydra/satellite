@@ -1,4 +1,5 @@
 -- Uses one part of a thing as a player does: CLASS (name), COMP (component name, or nil for the thing itself), NTH.
+-- ACTION = which entry of the menu to pick, from 0 (hold use long enough for it to show, 40 frames).
 -- (Stays there for STAY frames: only somebody close by reports what changed.) Stands around it until the game says it looks at the thing, then taps use. HOLD_FRAMES = how long the key is held.
 local G = VotVMP.game; local p, pc = G.local_player(), G.controller(); local a
 do local n = 0 for _, x in ipairs(FindAllOf(CLASS) or {}) do if x:IsValid() then n = n + 1 if n == (NTH or 1) then a = x end end end end
@@ -29,6 +30,7 @@ DEV_LOOP(function()
     end
   elseif state == "press" then aim_at()
     if n == wait then p["InpActEvt_use_K2Node_InputActionEvent_42"](p, { KeyName = FName("E") }) end
+    if ACTION and n == wait + (HOLD_FRAMES or 3) - 1 then p.actionIndex = ACTION; p:useSelectedAction() end        -- picks from the menu that holding use shows
     if n >= wait + (HOLD_FRAMES or 3) then p["InpActEvt_use_K2Node_InputActionEvent_41"](p, { KeyName = FName("E") }); P("T used", CLASS, COMP or "", "from spot", spot, "part", p.lookAtComponent:IsValid() and p.lookAtComponent:GetFName():ToString()); state, wait = "home", n + (STAY or 200) end
   elseif state == "home" and n >= wait then go_home() return true end
   return false

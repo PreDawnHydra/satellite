@@ -12,6 +12,13 @@ if [ ! -x "$LUA" ]; then
   # a fixed hash seed makes a failing random test fail again with the same SEED
   gcc -O2 -w -DLUA_USE_POSIX '-Dluai_makeseed(L)=1' -I"$R/include" -o "$LUA" "${src[@]}" "$ROOT/tools/lua/stub.c" -lm
 fi
+# the same for the compiler, whose listing shows every global name the mod uses (test_globals.lua)
+LUAC="$ROOT/tools/lua/luac"
+if [ ! -x "$LUAC" ]; then
+  R="$ROOT/tools/ue4ss-src/deps/first/LuaRaw"
+  src=(); for f in "$R"/src/*.c; do case "$f" in */lua.c|*/luauser.c) ;; *) src+=("$f") ;; esac; done
+  gcc -O2 -w -DLUA_USE_POSIX -I"$R/include" -o "$LUAC" "${src[@]}" "$ROOT/tools/lua/stub.c" -lm
+fi
 # four at a time; each one's output in one piece
 export LUA ROOT
 printf '%s\0' "$ROOT"/tests/lua/test_*.lua | xargs -0 -n1 -P4 bash -c 'out="$("$LUA" "$1" "$ROOT" 2>&1)"; code=$?; printf "== %s\n%s\n" "$(basename "$1")" "$out"; exit $((code != 0))' _

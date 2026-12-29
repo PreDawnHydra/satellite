@@ -65,6 +65,11 @@ namespace
     UObject *g_load_level = nullptr, *g_lib_end = nullptr;
     uint64_t g_calls = 0;                                  // script calls since the mod last looked
     struct Running { UObject* object; UObject* fn; };
+    // What the player of this copy does with a husk only for themself, such as opening its inventory: runs here, not at the owner's.
+    struct OwnUse { std::wstring cls, fn; int action; };   // action: only this choice of the menu, or -1
+    std::vector<OwnUse> g_own_uses;                        // set once
+    Running g_own{};                                       // the one running now
+    bool g_visitor = false;                                // the owner's copy runs what another player did: no screens and hints here
     std::vector<Running> g_running;
 
     UObject* class_of(UObject* o) { return reinterpret_cast<UObject*>(o->GetClassPrivate()); }
@@ -163,7 +168,13 @@ namespace
         return c.get<UObject*>(L"ReturnValue");
     }
 
-    void read_component(UObject* c, bool root, uint16_t base, const std::function<void(uint16_t, std::string&&)>& put)
+    bool is_sound(UObject* c)
+    {
+        static UObject* cls = nullptr;
+        if (!cls) cls = default_object(L"/Script/Engine.AudioComponent");
+        return cls && c && c->IsA(static_cast<UClass*>(cls));
+    }
+    void read_component(UObject* c, bool root, uint16_t base, bool full, const std::function<void(uint16_t, std::string&&)>& put)
     {
         if (auto* loc = field<Vec>(c, L"RelativeLocation"))
         {
@@ -173,7 +184,8 @@ namespace
             if (int v = bool_field(c, L"bVisible"); v >= 0) put(base + Visible, std::string(1, static_cast<char>(v)));
             if (int v = bool_field(c, L"bHiddenInGame"); v >= 0) put(base + Hidden, std::string(1, static_cast<char>(v)));
         }
-        if (int v = bool_field(c, L"bIsActive"); v >= 0) put(base + Active, std::string(1, static_cast<char>(v)));
+        // sounds are told when they start (note_part), a glance now and then would miss short ones; only newcomers are told what is on
+        if (int v = bool_field(c, L"bIsActive"); v >= 0 && (full || !is_sound(c))) put(base + Active, std::string(1, static_cast<char>(v)));
         for (const wchar_t* n : {L"SkeletalMesh", L"StaticMesh", L"Sound", L"Template"})
             if (auto** m = field<UObject*>(c, n)) { if (auto s = asset(*m); !s.empty()) put(base + Mesh, std::move(s)); break; }
         if (auto* v = field<float>(c, L"Intensity")) put(base + Bright, raw(*v));
@@ -302,7 +314,7 @@ namespace
             {
                 UObject* o = *static_cast<UObject**>(at);
                 if (!o || UObjectArray::IndexToObject(o->GetInternalIndex())->IsUnreachable()) break;
-                if (part_of(o, t.a)) read_component(o, o == root, base, put);
+                if (part_of(o, t.a)) read_component(o, o == root, base, full, put);
                 else if (auto s = reference(o); s.size() > 1) put(base, std::move(s));
                 break;
             }
@@ -373,7 +385,7 @@ namespace
         const auto n = fn->GetName();
         bool ok = false;
         for (const wchar_t* w : {L"player", L"actionOptionIndex", L"addDamage", L"damageByPlayer", L"impactDamage", L"fireDamage", L"receivedPhyiscsDamage", L"kicked", L"thrown", L"ignite", L"extinguishFire",
-                                 L"exploded", L"reachedBy", L"microwave", L"hooked", L"unhook", L"slice", L"crowbar", L"padlock", L"insertBattery", L"cleanSponge", L"addTemperature", L"digUp"})
+                                 L"exploded", L"reachedBy", L"microwave", L"hooked", L"unhook", L"slice", L"crowbar", L"padlock", L"insertBattery", L"cleanSponge", L"addTemperature", L"digUp", L"triggerFly"})
             if (starts(n, w)) ok = true;
         return g_forward[fn] = ok;
     }
@@ -416,7 +428,7 @@ namespace
             if (p->GetClass().GetName() == L"ObjectProperty")
             {
                 UObject* o = *static_cast<UObject**>(at);
-                if (o && class_of(o)->GetName() == L"mainPlayer_C") v = "@player"; else if (o) v = asset(o);
+                if (o && class_of(o)->GetName() == L"mainPlayer_C") v = "@player"; else if (o) { v = asset(o); if (v.size() < 2) if (v = reference(o); !v.empty()) v = "@level " + v; }
             }
             else
             {
@@ -428,6 +440,22 @@ namespace
             if (!v.empty()) out += to_utf8(p->GetName()) + "=" + v + "\x1e";
         }
         return out;
+    }
+    bool own_use(UObject* object, UObject* fn, FFrame& stack)
+    {
+        if (g_own_uses.empty()) return false;
+        const auto name = fn->GetName();
+        for (const OwnUse& u : g_own_uses)
+        {
+            if (u.fn != name) continue;
+            bool is = false;
+            for (UStruct* s = static_cast<UStruct*>(class_of(object)); s && !is; s = s->GetSuperStruct()) is = s->GetName() == u.cls;
+            if (!is) continue;
+            if (u.action < 0) return true;
+            for (FProperty* p : TFieldRange<FProperty>(stack.Node(), EFieldIterationFlags::None))
+                if (p->GetFName() == FName(L"action", FNAME_Add) && p->GetSize() == 1 && stack.Locals()) return *(stack.Locals() + p->GetOffset_Internal()) == u.action;
+        }
+        return false;
     }
     void news(std::initializer_list<std::string> parts)
     {
@@ -497,6 +525,69 @@ namespace
         c.run();                                        // arrives here once more, without script, and goes straight on
         if (ret && result) std::memcpy(result, ret->ContainerPtrToValuePtr<void>(c.data()), static_cast<size_t>(ret->GetSize()));
     }
+    // Sounds that are parts of something, switched on and off by its script or by something on the stage.
+    struct Switch { const wchar_t* owner; const wchar_t* fn; const wchar_t* number; const wchar_t* flag; UFunction* f; UnrealScriptFunction original; };
+    Switch g_switches[] = {
+        {L"/Script/Engine.Default__ActorComponent", L"Activate", nullptr, L"bReset", nullptr, nullptr}, {L"/Script/Engine.Default__ActorComponent", L"Deactivate", nullptr, nullptr, nullptr, nullptr},
+        {L"/Script/Engine.Default__ActorComponent", L"SetActive", nullptr, L"bNewActive", nullptr, nullptr}, {L"/Script/Engine.Default__AudioComponent", L"Play", L"StartTime", nullptr, nullptr, nullptr},
+        {L"/Script/Engine.Default__AudioComponent", L"Stop", nullptr, nullptr, nullptr, nullptr}, {L"/Script/Engine.Default__AudioComponent", L"FadeIn", L"FadeInDuration", nullptr, nullptr, nullptr},
+        {L"/Script/Engine.Default__AudioComponent", L"FadeOut", L"FadeOutDuration", nullptr, nullptr, nullptr}};
+    struct Often { std::chrono::steady_clock::time_point since; int n; };
+    std::unordered_map<UObject*, Often> g_often;
+    bool g_switching = false;                                // this copy does what it was told: not news
+    // -> the actor on the stage whose doing or whose part this is
+    void note_part(size_t which, UObject* part, Call& c)
+    {
+        UObject *owner = part->GetOuterPrivate(), *by = acting();
+        const auto at = g_by_actor.find(owner);
+        const bool own = at != g_by_actor.end();
+        if (own ? g_husks.count(owner) > 0 : !by || !g_by_actor.count(by) || g_husks.count(by)) return;
+        if (by && g_echoes.count(by)) return;
+        const auto path = own ? to_utf8(part->GetName()) : reference(part);
+        if (path.empty()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (g_often.size() > 512) g_often.clear();
+        Often& o = g_often[part];
+        if (now - o.since > std::chrono::seconds(1)) o = {now, 0};
+        if (++o.n > 8) return;                               // a script that starts it again every frame
+        const Switch& s = g_switches[which];
+        FProperty* flag = s.flag ? c.prop(s.flag) : nullptr;
+        const float v = s.number && c.prop(s.number) ? c.get<float>(s.number)
+            : flag && static_cast<FBoolProperty*>(flag)->GetPropertyValue(flag->ContainerPtrToValuePtr<void>(c.data())) ? 1.0f : 0.0f;
+        news({"part", own ? std::to_string(at->second) : "0", std::to_string(which), path, std::to_string(v)});
+    }
+    template <size_t I> void stand_in_switch(UObject* context, FFrame& stack, void* const result)
+    {
+        Switch& s = g_switches[I];
+        if (!g_on || g_switching || !stack.Code() || GetCurrentThreadId() != g_thread || !is_sound(context)) return s.original(context, stack, result);
+        Call c(context, s.fn);
+        for (size_t i = 0; FProperty* p = c.param(i); ++i)
+        {
+            if (p->HasAnyPropertyFlags(CPF_ReturnParm)) continue;
+            alignas(16) uint8_t value[128] = {};
+            void* at = p->ContainerPtrToValuePtr<void>(c.data());
+            // what the script leaves out it still names; the engine's own value for it is there already
+            stack.Step(stack.Object(), value);
+            if (auto* b = CastField<FBoolProperty>(p)) b->SetPropertyValue(at, value[0] != 0);
+            else if (p->GetSize() <= 128) std::memcpy(at, value, static_cast<size_t>(p->GetSize()));
+        }
+        ++stack.Code();                                      // the end-of-parameters mark
+        note_part(I, context, c);
+        c.run();                                             // arrives here once more, without script, and goes straight on
+    }
+    template <size_t... I> void install_switches(std::index_sequence<I...>)
+    {
+        UnrealScriptFunction stand_ins[] = {&stand_in_switch<I>...};
+        for (size_t i = 0; i < sizeof...(I); ++i)
+        {
+            Switch& s = g_switches[i];
+            UObject* owner = s.f ? nullptr : default_object(s.owner);
+            if (!owner || !(s.f = owner->GetFunctionByNameInChain(s.fn))) continue;
+            s.original = s.f->GetFuncPtr();
+            s.f->SetFuncPtr(stand_ins[i]);
+        }
+    }
+
     // Some things in the world end the game for whoever they catch by closing it or going to the menu. In a shared
     // world that is this player's death, not the end for everybody: it is reported instead of done.
     UFunction* g_quit = nullptr;
@@ -710,7 +801,7 @@ namespace votvmp
     {
         g_on = false;
         g_actors.clear(); g_by_actor.clear(); g_husks.clear(); g_running.clear(); g_news.clear(); g_layouts.clear();
-        g_echoes.clear(); g_discard.clear();
+        g_echoes.clear(); g_discard.clear(); g_often.clear(); g_own = {}; g_visitor = false;
         g_quiet.clear(); g_forward.clear(); g_idle_class.clear(); g_idle_names.clear(); g_taken.clear();
         g_aware.clear(); g_aware_class.clear(); g_crowd.clear(); g_lots.clear(); g_looker_names.clear(); g_looker_class.clear(); g_trigger.clear(); g_deflect = g_bypass = false;
     }
@@ -767,8 +858,12 @@ namespace votvmp
             if (UObject* by = acting(); by && g_echoes.count(by)) { stack.Code() = g_nothing; return; }
         // A creature whose script goes round in circles would freeze the whole game: cut it short.
         if (++g_calls > 1000000 && g_by_actor.count(object)) { if (!g_looped) { g_looped = true; news({"loop", to_utf8(class_of(object)->GetName()), to_utf8(fn->GetName())}); } stack.Code() = g_nothing; return; }
+        // What another player does here concerns that player's screen, not this one.
+        if (g_visitor && (fn->GetName() == L"addHint" || (is_player(object) && fn->GetName() == L"setActiveInterface") || fn->GetName() == L"openPropInv")) { stack.Code() = g_nothing; return; }
         if (!g_husks.empty() && g_husks.count(object))
         {
+            if (g_own.object == object) { g_running.push_back({object, fn}); return; }
+            if (!g_own.object && by_player() && own_use(object, fn, stack)) { g_own = {object, fn}; g_running.push_back({object, fn}); return; }
             if (quiet_function(fn)) return;
             if (by_player() && forwarded_function(fn))
             {
@@ -794,8 +889,9 @@ namespace votvmp
         }
         g_running.push_back({object, fn});
     }
-    void stage_script_ends(UObject*, FFrame& stack)
+    void stage_script_ends(UObject* object, FFrame& stack)
     {
+        if (g_own.object && g_own.object == object && g_own.fn == reinterpret_cast<UObject*>(stack.Node())) g_own = {};
         if (g_running.empty() || GetCurrentThreadId() != g_thread) return;
         UObject* fn = reinterpret_cast<UObject*>(stack.Node());
         for (size_t i = g_running.size(); i > 0; --i)
@@ -823,7 +919,7 @@ namespace votvmp
             split(names, [](std::wstring&& n) { g_idle_names.push_back(std::move(n)); });
             split(aware, [](std::wstring&& n) { g_aware.insert(std::move(n)); });
             g_deflect = deflect;
-            if (on) install_cues(std::make_index_sequence<std::size(g_cues)>());
+            if (on) { install_cues(std::make_index_sequence<std::size(g_cues)>()); install_switches(std::make_index_sequence<std::size(g_switches)>()); }
             g_thread = GetCurrentThreadId();
             g_on = on;
             return 0;
@@ -886,12 +982,12 @@ namespace votvmp
         // VotVMPStage_Bypass(on)        while on, taken functions run
         lua.register_function("VotVMPStage_Bypass", [](const Lua& l) -> int { g_bypass = l.get_bool(); return 0; });
         // VotVMPStage_News() -> lines of fields: new h class maker by_player pawn aware maker-h maker-address address |
-        // start h class name aware params-or-dash | cue kind asset x y z pitch yaw roll volume pitch attenuation | gone h | call h fn params | take fn params
+        // start h class name aware params-or-dash | cue kind asset x y z pitch yaw roll volume pitch attenuation | part h which name-or-path value | gone h | call h fn params | take fn params
         lua.register_function("VotVMPStage_News", [](const Lua& l) -> int {
             // made by an echo: the owner's copy makes the one that counts
             for (auto list = std::move(g_discard); UObject* a : list) { Call c(a, L"K2_DestroyActor"); if (c) c.run(); }
             g_discard.clear();
-            ++g_beats; g_calls = 0; g_darts = 0; g_dartsman = nullptr; g_looped = false; l.set_string(g_news); g_news.clear(); return 1; });
+            ++g_beats; g_own = {}; g_calls = 0; g_darts = 0; g_dartsman = nullptr; g_looped = false; l.set_string(g_news); g_news.clear(); return 1; });
         lua.register_function("VotVMPStage_Deep", [](const Lua& l) -> int {
             std::wstring all = to_wide(l.get_string());
             g_deep.clear();
@@ -1048,11 +1144,75 @@ namespace votvmp
             l.set_bool(t && apply_state(*t, d, parts));
             return 1;
         });
-        // VotVMPStage_Call(h, function, params) -> ok  params as reported by "call"; @player is this copy's player
+        // VotVMPStage_OwnUse("class:function,class:function=action")     see OwnUse
+        lua.register_function("VotVMPStage_OwnUse", [](const Lua& l) -> int {
+            const std::wstring all = to_wide(l.get_string());
+            g_own_uses.clear();
+            for (size_t a = 0; a < all.size();)
+            {
+                size_t b = all.find(L',', a); if (b == std::wstring::npos) b = all.size();
+                const auto one = all.substr(a, b - a);
+                const size_t c = one.find(L':'), e = one.find(L'=');
+                if (c != std::wstring::npos) g_own_uses.push_back({one.substr(0, c), one.substr(c + 1, e == std::wstring::npos ? e : e - c - 1), e == std::wstring::npos ? -1 : std::stoi(one.substr(e + 1))});
+                a = b + 1;
+            }
+            return 0;
+        });
+        // VotVMPStage_Part(h or 0, which, name or path, value) -> ok     does to a sound what the owner's script did, see "part"
+        lua.register_function("VotVMPStage_Part", [](const Lua& l) -> int {
+            Actor* t = arg(l);
+            const auto which = static_cast<size_t>(l.get_integer());
+            const std::wstring path = to_wide(l.get_string());
+            const float v = static_cast<float>(l.get_number());
+            UObject* part = nullptr;
+            if (t) { for (const Field& f : layout_of(t->a)) if (f.kind == Kind::Object) if (UObject* o = *static_cast<UObject**>(f.p->ContainerPtrToValuePtr<void>(t->a)); part_of(o, t->a) && o->GetName() == path) part = o; }
+            else if (path.find(L":PersistentLevel.") != std::wstring::npos) part = default_object(path.c_str());
+            const bool ok = which < std::size(g_switches) && is_sound(part);
+            if (ok)
+            {
+                const Switch& s = g_switches[which];
+                Call c(part, s.fn);
+                if (c)
+                {
+                    if (s.number) c.set(s.number, v);
+                    if (s.flag) c.set_bool(s.flag, v != 0);
+                    if (c.prop(L"FadeVolumeLevel")) c.set(L"FadeVolumeLevel", 1.0f);
+                    g_switching = true; c.run(); g_switching = false;
+                }
+            }
+            l.set_bool(ok);
+            return 1;
+        });
+        // VotVMPStage_Flag(h, name) -> value here, value the owner last told      VotVMPStage_SetFlag(h, name, on)
+        lua.register_function("VotVMPStage_Flag", [](const Lua& l) -> int {
+            Actor* t = arg(l);
+            const std::wstring name = to_wide(l.get_string());
+            if (!t) return 0;
+            const Layout& all = layout_of(t->a);
+            for (size_t i = 0; i < all.size(); ++i)
+                if (all[i].kind == Kind::Bool && all[i].p->GetName() == name)
+                {
+                    const bool now = static_cast<FBoolProperty*>(all[i].p)->GetPropertyValue(all[i].p->ContainerPtrToValuePtr<void>(t->a));
+                    auto it = t->sent.find(static_cast<uint16_t>((i + 1) * 16));
+                    l.set_bool(now); l.set_bool(it == t->sent.end() || it->second.empty() ? now : it->second[0] != 0);
+                    return 2;
+                }
+            return 0;
+        });
+        lua.register_function("VotVMPStage_SetFlag", [](const Lua& l) -> int {
+            Actor* t = arg(l);
+            const std::wstring name = to_wide(l.get_string());
+            const bool on = l.get_bool();
+            if (t) if (auto* p = CastField<FBoolProperty>(t->a->GetPropertyByNameInChain(name.c_str()))) p->SetPropertyValue(p->ContainerPtrToValuePtr<void>(t->a), on);
+            return 0;
+        });
+        // VotVMPStage_Call(h, function, params, visitor) -> ok  params as reported by "call"; @player is this copy's player.
+        // visitor: another player did it, so no screen opens and no hint shows here
         lua.register_function("VotVMPStage_Call", [](const Lua& l) -> int {
             Actor* t = arg(l);
             std::wstring name = to_wide(l.get_string());
             std::wstring params = to_wide(l.get_string());
+            const bool visitor = l.get_stack_size() > 0 && l.get_bool();
             Call c(t ? t->a : nullptr, name.c_str());
             if (!c) { l.set_bool(false); return 1; }
             for (size_t a = 0; a < params.size();)
@@ -1064,11 +1224,14 @@ namespace votvmp
                     {
                         auto v = params.substr(e + 1, b - e - 1);
                         if (v == L"@player") { if (auto* op = CastField<FObjectProperty>(p)) if (UObject* me = UObjectGlobals::FindFirstOf(L"mainPlayer_C")) if (me->IsA(op->GetPropertyClass())) c.set(p->GetName().c_str(), me); }
+                        else if (starts(v, L"@level ")) { if (auto* op = CastField<FObjectProperty>(p)) if (UObject* o = default_object(v.c_str() + 7); o && o->IsA(op->GetPropertyClass())) c.set(p->GetName().c_str(), o); }
                         else if (!CastField<FObjectProperty>(p)) p->ImportText(v.c_str(), p->ContainerPtrToValuePtr<void>(c.data()), 0, nullptr, nullptr);
                     }
                 a = b + 1;
             }
+            g_visitor = visitor;
             c.run();
+            g_visitor = false;
             l.set_bool(true);
             return 1;
         });

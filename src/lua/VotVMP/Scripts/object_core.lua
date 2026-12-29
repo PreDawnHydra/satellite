@@ -26,6 +26,8 @@
 --   unpack_item(text) -> handle    puts an item from a container list on the floor next to the player
 --   data(h) -> text, contents   spawn(class, data, contents, pose) -> handle or nil   destroy(h)
 --   player() -> {x, y, z} or nil   held() -> { [handle] = true }   drop_held()
+--   looked_at() -> handle of what the local player looks at, or nil
+--   box_at(h) -> pose where a container is used, or nil: where it is
 --   owns(key) -> is it in the local player's inventory   untake(key) -> bool, takes it out again
 local O = require("object_proto")
 local Pose = require("pose")
@@ -42,6 +44,8 @@ local C = {
   ROCK_CM = 6, ROCK_DEG = 10, ROCK_MS = 5000,       -- rocking on the spot this long also counts as lying still
   BLAME = 350,              -- something handled by another player this close is why an object at rest lost its hold
   BRACE_MS = 1500,          -- and it is held still for this long, or until the other player is done there
+  LOOSE_MS = 10000,         -- what jumps this soon after it got its weight back, touched by nobody, lay a hair too deep in something
+  AROUND = 250, AROUND_MS = 200, AROUND_REST = 450,      -- what lies this close to a thing others move is held still; looked for this often
   REACH = 400,              -- the local player can have bumped an object whose origin is this close
   CHAIN = 500, CHAIN_MS = 500,          -- so can an object this copy is moving
   SPAWN_REACH = 1500,       -- new objects this close to the local player are taken to be the player's doing
@@ -65,7 +69,7 @@ function Core.new(cfg)
   local buckets = {}
   for b = 0, C.BUCKETS - 1 do buckets[b] = {} end
   return setmetatable({
-    buckets = buckets, boxes = {}, box_no = 0, ops = {}, frame = 0,
+    buckets = buckets, squares = {}, boxes = {}, box_no = 0, ops = {}, frame = 0,
     host = cfg.host, me = cfg.me, w = cfg.world, tx = cfg.send, half_rtt = cfg.half_rtt or function() return 0 end, log = cfg.log or function() end,
     by_id = {}, by_h = {}, active = {}, count = 0,
     still = {}, fresh = {}, next_id = 1, next_tmp = 1, tmp = {}, limbo = {},
@@ -84,7 +88,27 @@ end
 
 local function bucket_of(id) return id % C.BUCKETS end
 
+-- Where things lie, by squares of AROUND: to find what is around something without looking at everything.
+local function square(x, y) return math.floor(x / C.AROUND) * 65536 + math.floor(y / C.AROUND) end
+local function map_out(self, o)
+  local at = o.square and self.squares[o.square]
+  if at then at[o.id] = nil; if not next(at) then self.squares[o.square] = nil end end
+  o.square = nil
+end
+local function map_in(self, o)
+  local p = o.pose
+  local k = p and square(p[1], p[2])
+  if k == o.square then return end
+  map_out(self, o)
+  if not k then return end
+  self.squares[k] = self.squares[k] or {}
+  self.squares[k][o.id], o.square = o, k
+end
+
+function Core:put_on_map(o) map_in(self, o) end
+
 local function add(self, o)
+  map_in(self, o)
   self.by_id[o.id] = o
   self.buckets[bucket_of(o.id)][o.id] = o
   if o.h then self.by_h[o.h] = o end
@@ -93,6 +117,7 @@ local function add(self, o)
 end
 local function drop(self, o)
   if self.on_drop then self.on_drop(o) end
+  map_out(self, o)
   if self.audit_key == o.id then self.audit_key = next(self.by_id, o.id) end
   if self.by_id[o.id] == o then self.by_id[o.id] = nil; self.buckets[bucket_of(o.id)][o.id] = nil; self.count = self.count - 1 end
   if o.h and self.by_h[o.h] == o then self.by_h[o.h] = nil end
@@ -123,6 +148,10 @@ local function entry(o)
     box = o.box, sim = o.sim, pose = o.final and o.final.pose or o.cur or o.pose }
 end
 local function near(a, b, r) return a and b and Pose.dist2(a, b) <= r * r end
+-- Can the local player be the one who changes what is in it? Some containers are not where they are used: world.box_at says where.
+local function near_box(self, o)
+  return near(self.player, o.h and self.w.box_at and self.w.box_at(o.h) or o.cur or o.pose, C.BOX_REACH)
+end
 
 ---------------------------------------------------------------------------------------------------------------
 -- The three states an object can be in on this copy
@@ -131,26 +160,39 @@ local function near(a, b, r) return a and b and Pose.dist2(a, b) <= r * r end
 -- again. What keeps coming back is held still, as long as nobody is near who could touch it.
 local function loosen(self, o)
   if not o.held_still then return end
-  o.held_still, o.braced = nil, nil; self.still[o.id] = nil
+  o.held_still, o.braced, o.around, o.quiet, o.loosed = nil, nil, nil, nil, self.now or 0; self.still[o.id] = nil
   if o.h then self.w.set_sim(o.h, o.sim) end
 end
 local function hold_still(self, o, now)
   if not o.backs or o.backs == 0 or now - o.back_at > C.BACK_MS then o.backs, o.back_at = 0, now end
   o.backs = o.backs + 1
-  if o.backs >= C.BACKS and o.sim then
+  if o.backs >= C.BACKS and o.sim and not o.held_still and o.h ~= self.looking then
     o.backs, o.held_still = 0, true; self.still[o.id] = o
     self.w.set_sim(o.h, false)
   end
 end
 
+local causes
+-- Others are moving things right here: without weight until they are done (see hold_around).
+local function hold_for_others(self, o)
+  o.held_still, o.braced, o.around, self.still[o.id] = true, self.now or 0, true, o
+  self.w.set_sim(o.h, false)
+end
+local function others_busy(self, o)
+  if not o.sim or not next(self.active) then return false end
+  local mine, any = causes(self, o, self.now or 0)
+  return any <= C.AROUND ^ 2 and any < mine
+end
 local function to_rest(self, o, pose)
   local w = self.w
   loosen(self, o)
   o.mode, o.pose, o.cur, o.track, o.final, o.grab, o.out, o.rise = "rest", pose, nil, nil, nil, false, nil, nil
   self.active[o.id] = nil
+  map_in(self, o)
   if not o.h then return end
   w.set_pose(o.h, pose)
   w.follow(o.h, false)
+  if others_busy(self, o) then return hold_for_others(self, o) end
   w.set_sim(o.h, o.sim)
   w.sleep(o.h)
 end
@@ -171,7 +213,7 @@ local function to_follow(self, o, source)
     if o.mode == "rest" then o.sim = self.w.sim(o.h) end
     if self.w.held()[o.h] then self.w.drop_held() end
     self.w.follow(o.h, true)
-    o.mode, o.grab = "follow", false
+    o.mode, o.grab, o.around_at = "follow", false, nil
     o.cur = o.cur or self.w.pose(o.h) or o.pose
     o.track = nil
     self.active[o.id] = o
@@ -323,7 +365,9 @@ end
 -- What others move is shown here without weight: it pushes and drops what touches it on this copy alone. What really becomes of
 -- that is seen on the other copy.
 -- -> squared distance to the nearest cause of ours, and to the nearest thing others have, however still
-local function causes(self, o, now)
+-- (what the local player looks at is about to be touched: the game lets nobody take hold of a thing without weight)
+function causes(self, o, now, touched_only)
+  if not touched_only and o.h and o.h == self.looking then return 0, 1e18 end
   local mine, any = 1e18, 1e18
   for _, m in pairs(self.active) do
     if m ~= o then
@@ -335,6 +379,30 @@ local function causes(self, o, now)
   local p = self.player
   if p and self.walked and now - self.walked < C.CHAIN_MS then mine = math.min(mine, Pose.dist2(p, o.pose)) end
   return mine, any
+end
+-- What others move has no weight here and does not give way: it would press what lies there into the table under it, and that
+-- falls out below as soon as it is let go. So all of it is held still beforehand, until the other player is done there. What is
+-- really pushed is pushed on the other copy, which says so.
+local function hold_around(self, o, now)
+  if o.around_at and now - o.around_at < C.AROUND_MS then return end
+  o.around_at = now
+  local p = o.cur or o.pose
+  local x, y = math.floor(p[1] / C.AROUND), math.floor(p[2] / C.AROUND)
+  for i = x - 1, x + 1 do for j = y - 1, y + 1 do
+    for _, n in pairs(self.squares[i * 65536 + j] or {}) do
+      if n.mode == "rest" and n.sim and n.h and not n.placing and near(p, n.pose, C.AROUND) then
+        if n.held_still then if n.braced then n.braced, n.around = now, true end
+        else
+          local mine, any = causes(self, n, now)
+          if any < mine then
+            local pose = self.w.pose(n.h)                    -- it may be on its way already
+            if pose and Pose.differs(pose, n.pose, C.FINE_CM, C.FINE_DEG) then self.w.set_pose(n.h, n.pose) end
+            hold_for_others(self, n)
+          end
+        end
+      end
+    end
+  end end
 end
 -- Lifts on their way. What is on one belongs to the copy that runs it (features/lifts.lua); the others wait for its word.
 local function on_lift(self, o, pose)
@@ -362,13 +430,21 @@ local function displaced(self, o, pose, now)
     if lift.mine then o.cur = pose; take(self, o, now, false) end
     return
   end
-  local mine, any = causes(self, o, now)
+  local mine, any = causes(self, o, now, true)
   local lost = any < C.BLAME ^ 2 and any < mine                       -- it leaned on something that others move
   if lost then
     self.stats.put_back = self.stats.put_back + 1
     to_rest(self, o, o.pose)
     -- held at once: put back again and again it would keep its neighbours moving, on this copy and through them on the others
-    if o.sim then o.held_still, o.braced, self.still[o.id] = true, now, o; self.w.set_sim(o.h, false) end
+    if o.sim and not o.held_still and o.h ~= self.looking then o.held_still, o.braced, self.still[o.id] = true, now, o; self.w.set_sim(o.h, false) end
+  elseif o.sim and o.loosed and now - o.loosed < C.LOOSE_MS and mine > C.REACH ^ 2 then
+    -- Let go on, it would drop through what it lies on. It stays as agreed until the local player touches something here.
+    self.stats.put_back = self.stats.put_back + 1
+    to_rest(self, o, o.pose)
+    if o.h ~= self.looking then
+      if not o.held_still then o.held_still, self.still[o.id] = true, o; self.w.set_sim(o.h, false) end
+      o.braced, o.around, o.quiet = nil, nil, true
+    end
   elseif self.host then
     o.cur = pose
     to_mine(self, o, now)
@@ -403,7 +479,7 @@ local check_near_boxes
 local function put_away(self, key)                          -- did it go into a container next to the player?
   if key == "" then return false end
   for _, o in pairs(self.boxes) do
-    if near(self.player, o.cur or o.pose, C.BOX_REACH) then
+    if near_box(self, o) then
       for _, it in ipairs(read_box(self, o) or {}) do if it.key == key:lower() then return true end end
     end
   end
@@ -449,7 +525,7 @@ local function check_box(self, o)
   if self.host then
     box_changed(o, items)
     host_all(self, O.box(o.id, 0, 0, {}, self.w.box(o.h)))
-  elseif not self.player or near(self.player, o.cur or o.pose, C.BOX_REACH) then
+  elseif not self.player or near_box(self, o) then
     box_changed(o, items)
     self.box_no = self.box_no + 1
     o.pending = o.pending or {}
@@ -463,13 +539,13 @@ local function check_box(self, o)
   end
 end
 function check_near_boxes(self)
-  for _, o in pairs(self.boxes) do if near(self.player, o.cur or o.pose, C.BOX_REACH) then check_box(self, o) end end
+  for _, o in pairs(self.boxes) do if near_box(self, o) then check_box(self, o) end end
 end
 local function boxes_step(self)
   self.frame = self.frame + 1
   if self.frame % 30 == 1 then
     self.near_boxes = {}
-    for _, o in pairs(self.boxes) do if near(self.player, o.cur or o.pose, C.BOX_REACH) then self.near_boxes[#self.near_boxes + 1] = o end end
+    for _, o in pairs(self.boxes) do if near_box(self, o) then self.near_boxes[#self.near_boxes + 1] = o end end
   end
   local n = #self.near_boxes
   if n > 0 then
@@ -519,7 +595,7 @@ end
 local function void_item(self, key)
   self.belongings = true
   for _, o in pairs(self.boxes) do                          -- put into a container in the meantime
-    if o.pending and next(o.pending) and near(self.player, o.cur or o.pose, C.BOX_REACH) then
+    if o.pending and next(o.pending) and near_box(self, o) then
       local items = read_box(self, o)
       if items and Box.take(items, key:lower()) then self.w.set_box(o.h, items); box_changed(o, items); return end
     end
@@ -611,6 +687,7 @@ function Core:update(now)
     if self.walk_from then self.walked = now end
     self.walk_from = self.player
   end
+  self.looking = w.looked_at and w.looked_at() or nil
   intake(self, now)
   local moved = w.moved()
   if not self.ready then return end           -- a joiner that does not have the list yet leaves everything alone
@@ -667,7 +744,12 @@ function Core:update(now)
   local done = {}
   for _, o in pairs(self.still) do
     local free
-    if o.braced then free = now - o.braced >= C.BRACE_MS or near(self.player, o.pose, C.REACH) and self.walked == now
+    if o.quiet then
+      free = causes(self, o, now) <= C.REACH ^ 2
+    elseif o.around then
+      free = now - o.braced >= C.AROUND_REST
+      if not free and (self.walked == now or o.h == self.looking) then local mine, any = causes(self, o, now); free = mine < any end
+    elseif o.braced then free = now - o.braced >= C.BRACE_MS or o.h == self.looking or near(self.player, o.pose, C.REACH) and self.walked == now
     else free = near(self.player, o.pose, C.STILL_NEAR) end
     if free then loosen(self, o); w.sleep(o.h) end
   end
@@ -680,6 +762,7 @@ function Core:update(now)
       end
       if not o.grab and (now - o.moved_at >= C.STILL_MS or now - o.spot_at >= C.ROCK_MS) and not (self.lifts and self.lifts[1] and on_lift(self, o)) then done[#done + 1] = o end
     else
+      hold_around(self, o, now)
       local c = clock_of(self, o.source)
       -- Play position in the track. When data runs out the object waits; when it comes again the object catches
       -- up a bit faster than real time instead of jumping.
