@@ -1,0 +1,4 @@
+# source lib.sh, look.sh and menu.sh first. shotx <out.png>: picture of the window. Use the mouse with xdotool on DISPLAY=:120 (window at 160,90).
+# pausemenu: main in a paused world on the hidden display, our menu open
+pausemenu() { export DISPLAY=:120; down; scripts/deploy.sh main >/dev/null; printf 'autoload=flatgrass\nslot=votvmp_m%d\n' $RANDOM > "$(bin main)/Mods/VotVMP/dev.txt"; rm -f "$(bin main)/UE4SS.log"; (VOTVMP_PREFIX="$(prefix main)" nohup scripts/run-instance.sh main -vulkan >/dev/null 2>&1 &); sleep ${1:-75}; W=$(xdotool search --name "Voices of the Void" | tail -1); xdotool windowfocus $W; xdotool key Escape; sleep 4; echo 'VotVMP.menu.toggle()' | lua main 2 >/dev/null; press main Character; }
+shotx() { ffmpeg -y -loglevel error -f x11grab -video_size 960x540 -i :120+160,90 -frames:v 1 "$1"; }

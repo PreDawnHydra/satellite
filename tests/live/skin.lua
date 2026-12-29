@@ -1,0 +1,3 @@
+-- SKIN = name: puts this skin on every other player's body here, and says where the hand is.
+local PP = require("puppets"); for id, p in pairs(PP.list) do p.skin = SKIN; if p.actor and p.actor:IsValid() then p.actor:K2_DestroyActor() end p.actor = nil end
+local n = 0; DEV_LOOP(function() n = n + 1; if n < 60 then return false end for id, p in pairs(PP.list) do local m = p.actor.Mesh; P(SKIN, "missing", tostring(p.skin_missing), m.SkeletalMesh:GetFullName():match("[^/]+$"), "bones", m:GetNumBones(), "hand", m:DoesSocketExist(FName("hand_R")), p.held and p.held.AttachSocketName:ToString()) end return true end)

@@ -1,0 +1,68 @@
+# --- Copied game install (never commit game files) ---
+Game_Files/
+
+# --- Large game / engine assets ---
+*.pak
+*.utoc
+*.ucas
+*.sig
+*.exe
+*.7z
+# Prebuilt binaries are ignored everywhere except our own mod source/output folders
+*.dll
+*.pdb
+!Mods/**/*.dll
+!src/**/*.dll
+
+# --- Unreal Engine build output / caches ---
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+Build/
+*.VC.db
+*.VC.opendb
+*.opensdf
+*.sdf
+*.suo
+*.sln.docstates
+
+# --- Visual Studio / IDEs ---
+.vs/
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/tasks.json
+
+# --- Logs, UE4SS logs, crash dumps ---
+*.log
+UE4SS.log
+UE4SS_ObjectDump.txt
+*.dmp
+crashdumps/
+CrashReportClient/
+
+# --- OS junk ---
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# --- RE tooling: Wine prefix, downloaded tools, run trees, large dumps ---
+/tools/
+re/dumps/
+re/pak_filelist.txt
+
+# --- Local backups of the user's moved mods/configs (never commit) ---
+/backups/
+
+# --- Local build output ---
+/build/
+__pycache__/
+repl.lua
+repl.out
+repl.tmp
+
+# --- What players download, made by scripts/package.sh ---
+/dist/

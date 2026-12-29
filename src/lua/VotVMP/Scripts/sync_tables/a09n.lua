@@ -1,0 +1,176 @@
+-- Game-specific names for game build a09n (0.9.0). Everything the mod looks up in the game by name lives here,
+-- so supporting a new game build is a table update (architecture plan, section 10).
+return {
+  game_version = "0.9.0",
+  player_class = "mainPlayer_C",
+  -- Remote player body
+  body_mesh = "/Game/meshes/kerfurAnthro/sk/kerfurOmega_KelSkin.kerfurOmega_KelSkin",
+  body_anim_class = "/Game/meshes/kerfurAnthro/sk/AnimBlueprint_kerfurOmega_regular.AnimBlueprint_kerfurOmega_regular_C",
+  body_offset = { X = 0.0, Y = 0.0, Z = -85.0 },
+  body_yaw = -90.0,
+  body_scale = 0.9,
+  capsule_radius = 20.0,
+  capsule_half_height = 85.0, crouched_half_height = 30.0,
+  nameplate_height = 105.0,
+  walk_pace = 1.1,                    -- how much quicker feet go than in the game, whose steps are too few and short for its speed
+  foot_bones = { "foot_R", "foot_L" }, sound_falloff = "/Game/audio/misc/att_default.att_default",
+  own_bodies = { "mesh_playerVisible", "Mesh" }, own_pivot = "pmPivot",     -- what the player sees of themself, and what mirrors and cameras see
+  swim_depth = 20,                    -- how far the water has to reach above the player's middle to swim
+  ladder_class = "ladder_C", rung_offset = 25, rung_spacing = 50,          -- the lowest rung above a ladder's foot, and the next ones
+  eye_height = 70.0,
+  head_share = 0.7,                   -- of looking up and down, what the head does; the eyes do the rest
+  head_bone = "head", arm_bones = { "upperarm_L", "upperarm_R" }, hand_bone = "hand_R", finger_bone = "finger_3_1_R", palm = 0.75, bulky = 25, rim = 5,
+  game_pack = "Paks/VotV-WindowsNoEditor.pak",        -- below the game's Content folder
+  hold_roll = {},                     -- mesh name -> degrees around its length, for long things that lie wrong in the hand
+  hold_socket = "held_item",          -- a skin may bring a socket of this name to say exactly where and how things are held
+  first_person = { "arms", "weapon", "wSubmesh", "mesh_playerVisible" },       -- parts of the player only they see
+  flashlight_component = "light_R",
+  typed_on = { passwordLock_C = true },                 -- things that take what is typed while they are looked at
+  -- Every death goes through these; each has a switch called "death".
+  death_functions = { "/Game/main/mainPlayer.mainPlayer_C:ragdollMode", "/Game/main/mainPlayer.mainPlayer_C:fallen" },
+  sleep_speed = 20, sleep_enough = 98,      -- how much faster the game runs while sleeping; a little below where it wakes the player
+  vital_needs = { "food", "sleep" }, needs_after_death = 50,     -- nobody comes back only to starve at once
+  -- Game helpers
+  lib_cdo = "/Game/main/lib.Default__lib_C",
+  gamemode_class = "mainGamemode_C",
+  game_instance_class = "mainGameInstance_C",
+  save_slot_class = "/Game/main/saveSlot.saveSlot_C",
+  export_slot = "votvmp_export",     -- host: scratch copy of the live world, sent to joiners
+  join_slot = "votvmp_join",         -- joiner: the host's world lands here, so the joiner's own saves stay untouched
+  load_level_option = "PQXYyeofZ8cr5rJD4YXLVw",   -- the option string the game's own menu passes; loads hang without it
+  menu_map = "menu",
+  menu_widget_class = "ui_menu_C",
+  -- Which top-level properties of the world save belong to one player (everything else is the shared world).
+  -- The host keeps these per player and swaps them into the world a returning player receives.
+  player_save_properties = {
+    "playerTransform", "subLevelPlayerPositions",
+    "inventoryData", "equipment", "hold", "beginEquipment",   -- beginEquipment: starter gear not handed out yet
+    "health", "p_health", "maxHealth", "food", "sleep", "coffeePower", "Strength", "agility",
+    "food_consumed", "food_tolerance", "battery", "flashlightBattery",
+  },
+  -- Per-level arrays that line up index by index with the world's level list: a player's copy is only used
+  -- when it has as many entries as the world's, otherwise the world's is kept.
+  player_save_aligned_arrays = { subLevelPlayerPositions = true },
+  -- Carried items live in the save's shared list of container contents: the player's inventory is one fixed
+  -- entry, and every saved container object (a worn backpack, a held box) names its own entry in its first
+  -- integer slot. See player_bundle.lua.
+  container_stack_property = "GObjStack",
+  container_stack_player_index = 0,
+  saved_object_struct = "struct_save",
+  container_class = "/Game/objects/prop_container.prop_container_C",
+  -- Letting go of the use key: makes the player drop what they are dragging.
+  use_release_event = "InpActEvt_use_K2Node_InputActionEvent_41",
+  -- Fixtures whose record holds where something is along its way rather than a state others can take over.
+  fixtures_not_shared = { stepper_C = true, drone_C = true },
+  -- Fixture kinds with further fields that belong to each copy (here: how many things it found itself wired to).
+  fixture_own_fields = { powerControl_C = { "ints_14_%x+=%b()" } },
+  fog_class = "weatherFogController_C",
+  lightning_class = "/Game/objects/misc/lightningStrike.lightningStrike_C",
+  -- Loose things whose record cannot be given to an existing one (it is made new, or drives or walks by itself).
+  object_states_not_shared = { "^dirthole", "^ragdoll", "^ATV_", "^prop_librarian", "^laptop_" },
+  -- Parts of things that swing on a hinge: shared like loose objects.
+  hinges = { "^prop_swinger", "^prop_safeDoor", "^prop_bunkhouseDoor", "^prop_fridgeDoor", "^prop_microwaveDoor", "^prop_cargolift" },
+  -- Parts of a record that say where such a door is: left out, the door is shared by itself.
+  record_left_out = { { "^prop_microwave_C", "vectors_46_%x+=%b(),?" } },
+  -- Switches the game does not save. set + call: write the flag, then call this. on/off: functions that do it.
+  object_extra_flags = {
+    { "^prop_cookingPad", "Active", call = "upd" }, { "^prop_bbq", "Active", call = "upd" }, { "^prop_sprinkler", "Active", call = "upd" },
+    { "^prop_microwave_C", "opened", on = "openDoor", off = "closeDoor" },
+    -- set + line: write the flag and run that little animation of the object
+    { "^prop_swinger", "Locked" }, { "^prop_safeDoor", "Locked" }, { "^prop_safeDoor", "opened" },
+    { "^growingPlant", "hideDirt", call = "UserConstructionScript" },
+    { "^cremator", "isClosed" }, { "^cremator", "isActive", line = "handleLimeline", call = "upd" }, { "^cremator", "pouring", call = "updPour" },
+  },
+  -- Things of the level that can be used but are never saved (features/fittings.lua).
+  -- fields: what counts. show: what to call when a field was set from outside. start: while the flag "unless" is off, a
+  -- change is made by calling this instead. vanishes: all that counts is whether it is still there.
+  fittings = {
+    { class = "locker_C", fields = { "opened", "head", "blockedBy" }, show = { opened = { on = { "a:Play" }, off = { "a:Reverse" } } } },
+    { class = "droneConsole_C", fields = { "opened" }, show = { opened = { on = { "a:Play", "setButtonsCollision", "audio_door:Play|StartTime=0" }, off = { "a:Reverse", "setButtonsCollision", "audio_door:Play|StartTime=0" } } } },
+    { class = "signalDriveEraser_C", fields = { "processing" }, show = { processing = { on = { "audio_begin:Play|StartTime=0", "driverwiperDynamic:SetPlayRate|Rate=1" }, off = { "driverwiperDynamic:SetPlayRate|Rate=0" } } } },
+    { class = "TheDoor_C", fields = { "moveDir" }, show = { moveDir = { on = { "open" }, off = { "close" } } } },
+    { class = "dirthole_rake_C", vanishes = true },
+  },
+  -- Lifts (features/lifts.lua). platform: the part that carries things. press: what pressing the button is to the game.
+  -- wide, low, high: how far around the platform's middle something counts as standing on it. behind: this far below or above
+  -- its point it is held up for good, whatever the reason.
+  lifts = { class = "cargoLift_C", platform = "lift", press = "NewEnumerator4", wide = 210, low = -90, high = 260, behind = 30, after_ms = 700 },
+  -- Values that belong to everybody (features/share.lua, kinds in share_core.lua). where: the save, or the game mode.
+  shared_values = {
+    { name = "Points", kind = "sum" }, { name = "totalCompletedTaskParts", kind = "sum" }, { name = "arirReputation", kind = "sum" }, { name = "upgrades", kind = "sum" },
+    { name = "emails", kind = "list" }, { name = "orders", kind = "list", twice = true }, { name = "crafts", kind = "list" },
+    { name = "advancements", kind = "list" }, { name = "advancementsCompleted", kind = "list", twice = true }, { name = "advancementsNames", kind = "list" },
+    { name = "catchedSignals", kind = "list" }, { name = "soldSignals", kind = "list" }, { name = "specials", kind = "list" },
+    { name = "savedSignals_0", kind = "list", where = "mode", twice = true }, { name = "savedSignals_obs", kind = "list" }, { name = "savedSignals_comp_obs", kind = "list" },
+    { name = "arirPranks_flirty", kind = "list", twice = true }, { name = "arirPranks_good", kind = "list", twice = true }, { name = "arirPranks_inconv", kind = "list", twice = true },
+    { name = "arirPranks_mean", kind = "list", twice = true }, { name = "arirPranks_neutral", kind = "list", twice = true },
+    { name = "Task", kind = "value" }, { name = "taskNew", kind = "value" }, { name = "loan", kind = "value" }, { name = "loanTime", kind = "host" },
+    { name = "signals", kind = "list", where = "sky", twice = true }, { name = "coords", kind = "value", where = "sky" },
+    { name = "desk", kind = "value", where = "desk" },            -- everything set on the main desk, as its own record
+    { name = "hasFailedWeek", kind = "host" }, { name = "dailyDelivery", kind = "value" }, { name = "servertimeBest", kind = "value" },
+  },
+  -- Vehicles (features/ride.lua). step: running numbers are passed on in steps this big. call: shows the new state.
+  vehicle_classes = { "/ATV", "/car1_" }, riding_field = "atv",
+  sit_place = { 60, 0, -24 },         -- where a driver's body goes on a vehicle
+  seated_eyes = -60,                  -- eye height above the player's middle on a chair, compared with standing
+  seated_middle = { -82, 125 },
+  seat_place = { 82, -150 },          -- where the body goes for somebody on a chair: ahead of and below the player's middle
+  handlebar = "cq_handle", grips = { -8, 34, 9 },          -- part of the vehicle that is steered with, and the right grip on it
+  vehicle_fields = {
+    { "lights", call = "Upd Lights" }, { "Brake" }, { "turbo" }, { "IsDrive" }, { "fuel", step = 1 }, { "battery", step = 1 }, { "health", step = 1, call = "updHealth" },
+    { "tires", call = "updTires" }, { "tiresTypes", call = "updTires" }, { "tiresDurability", step = 1 }, { "tiresFixes" }, { "hasSpareTire", call = "updSpareTire" },
+    { "hasBigLights", call = "updUpgrades" }, { "hasBumper", call = "updUpgrades" }, { "hasSolar", call = "updUpgrades" }, { "hasBelt", call = "updUpgrades" },
+    { "hasContainer", call = "updUpgrades" }, { "hasGuns", call = "updUpgrades" }, { "hasFloaties", call = "updUpgrades" }, { "hasMap", call = "updUpgrades" },
+    { "hasRadio", call = "updUpgrades" }, { "hasAircontrol", call = "updUpgrades" }, { "hasFly", call = "updUpgrades" }, { "hasChargedEngine", call = "updUpgrades" },
+    { "has_alternator", call = "updUpgrades" }, { "dirt", step = 0.1, call = "updDirt" }, { "input_left" }, { "input_right" },
+  },
+  vehicle_wear = { "fuel", "battery", "health", "tires", "tiresDurability", "dirt" },
+  sky_class = "spaceRenderer_C", desk_get = "gatherData", desk_set = "setData",
+  -- New signals in the sky are rolled on the host only.
+  sky_function = "/Game/objects/spaceRenderer.spaceRenderer_C:spawnSignal",
+  -- What the clock sets off by the hour: on the host only (a joined copy would place the daily order a second time).
+  hourly_function = "/Game/objects/misc/daynightCycle.daynightCycle_C:func_newHour",
+  -- Creatures and events (features/stage.lua).
+  event_function = "/Game/objects/triggers/trigger_eventer.trigger_eventer_C:runEvent", event_class = "trigger_eventer_C",
+  -- What makes things turn up in the world by chance or by the clock: runs on the host's copy only.
+  stage_host_only = {
+    "ticker_beehiveSpawner_C", "ticker_bp7Spawner_C", "ticker_bushSpawning_C", "ticker_deerSpawner_C", "ticker_disher_C", "ticker_dishUncalib_C",
+    "ticker_egSpawner_C", "ticker_eyers_C", "ticker_flickerer_C", "ticker_fossilhoundSpawner_C", "ticker_gost_C", "ticker_hexahiveSpawner_C",
+    "ticker_insomniacSpawner_C", "ticker_mannequinSpawner_C", "ticker_serverBreaker_C", "ticker_susHoleSpawner_C", "ticker_tick_C", "ticker_treeSpawner_C",
+    "ticker_wispSpawner_C", "ticker_yellowWispSpawner_C", "ticker_roachSummoner_C", "ticker_surveilanceMaster_C",
+    "ABplushSpawner_C", "bs_spawner_C", "bunnySpawner_C", "burgerSpawner_C", "furfurAltarSpawner_C", "greenFireSpawner_C", "impostorPropsMaster_C",
+    "jellyfishPath_C", "kerfusPossessor_C", "killerWispSpawner_C", "meatEater_C", "mushroomMaster_C", "mushroomSpawner_C", "pineconeSpawner_C",
+    "shroomCircle_C", "undergroundGarbageSpawner_C", "autumnLeafSpawner_C", "birchSpawner_C", "blackballSpawner_C", "ghostcarSpawner_C",
+    "goreSlithersSpawner_C", "grayBoarSpawner_C", "sugarcaneGrower_C", "piramidSpawner_C", "oilStainSpawn_C",
+  },
+  -- Those of them that ask for the player and are shown one of all the living: whoever is nearest to them, or one by lot.
+  stage_lookers_near = { "ABplushSpawner_C", "bs_spawner_C", "kerfusPossessor_C" },
+  stage_lookers_lot = { "ticker_bp7Spawner_C", "ticker_susHoleSpawner_C", "mushroomMaster_C", "pineconeSpawner_C", "undergroundGarbageSpawner_C",
+    "blackballSpawner_C", "grayBoarSpawner_C" },
+  -- Saved things that are alive: looked after by the stage instead of the object layer (and anything made from these).
+  stage_living = { "grayboar_C", "kerfurOmega_C", "eriePlushLive_C", "npc_goreSlither_C", "firetank_C" },
+  stage_loyal = { "^kerfurOmega" },                  -- helpers: stay with a player until another one tells them something
+  stage_echo = { "^explosion", "^arirGun_shoot" },                     -- over at once; every copy runs it for its own player
+  stage_devices = { "^transformerMGPanel" },          -- puzzles laid out by chance on each copy: run by whoever used them last
+  stage_deep = { "transformerMGPanel_C" },
+  stage_standing = { "drone_C", "stepper_C", "transformerMGPanel_C" },
+  nudged = { { class = "windturbine_C", fields = { "rot", "targetRot", "headRotation", "bladesMomentum", "mult" } } },     -- features/nudge.lua       -- not creatures, but they travel by themselves
+  -- Belongs to one player's own body or screen, or is synced elsewhere.
+  stage_never = { "^playerRagdoll", "^effect_", "^weatherFogController", "^lightningStrike", "^mainPlayer", "^ui_", "Widget", "^NewBlueprint41" },
+  objects_never = { "^effect_" },                    -- conditions of a player's body, saved with the player
+  -- Kinds whose numbers turn over or restart by chance: only their other fields tell a change.
+  -- unless: place of a number in the record = how far it has to go up (or down, if negative) to be somebody's doing
+  -- (a plant's fertilizer, water and fruit).
+  object_numbers_ignored = { { "^growingPlant", { [2] = 0.01, [3] = 10, [4] = -0.3 } }, { "^windturbine", {} } },
+  retell_ms = 150,                       -- how often the host tells how far one running object really is
+  personal_slot = "votvmp_me",           -- scratch save file for the player's own part
+  -- Generated field names inside the save's structs.
+  stack_items_field = "obj_11_89CC26B14C79E8F107FE6E9010A5AFC9",
+  saved_object_class_field = "class_3_5267A5ED44C89294283B8CBBEC685F8A",
+  saved_object_key_field = "key_64_B7A233344901C6E374869B97AEC5A257",
+  saved_object_ints_field = "ints_30_E691B1324599D17904E03BB5084DEBA0",
+  ints_field = "ints_5_89CC26B14C79E8F107FE6E9010A5AFC9",
+  equipment_data_field = "data_5_C195F69242C9AE793196B582EDDDFC9A",
+  -- Player skin packs (Multivoid-compatible layout, see re/model_mods.md)
+  skin_mesh_fmt = "/Game/Mods/VOTVCoop/%s.kerfurOmega_KelSkin", skin_texture_fmt = "/Game/Mods/VOTVCoop/tex_%s.tex_%s", skin_folder = "/Game/Mods/VOTVCoop/",
+}
