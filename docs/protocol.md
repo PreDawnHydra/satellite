@@ -228,3 +228,33 @@ When nobody is left in a level its last keeper sends its save; keepers also send
 point the platform hangs from. From the player who runs it to the keeper and on to the others there, every 100 ms while it moves (unreliable), and
 reliably when it starts, turns or stops. An empty name asks the keeper for the state of all lifts (somebody who just came). The keeper takes the
 press with the newer turn; whoever is refused gets the valid state back. Platform and load are ordinary objects of the player who runs it.
+
+## Pictures (messages 103 to 106; since 0.10.3)
+
+Photos, printed photos and drawings are lists in the save; a thing in the world names its picture by its place in the list. They are the same for
+everybody in every level, so they go through the host, on `CH_FILE`. Rules in `pictures_core.lua`.
+
+- 103 `BEGIN` and 104 `CHUNK` carry one picture: a new one, a changed one, or what the host says is at a place.
+- 105 `PLACED`, host to sender: arrived, and where it is now. Two players may make a picture at the same moment: the later one gets another place,
+  and the things that show it are renumbered with it.
+- 106 `HELLO`, from a player who joins: sums of what they have. The host sends what differs.
+
+## Dirt on the window (messages 107 and 108; since 0.10.3)
+
+107 `STROKES`: u8 count, then s1 window, s1 brush, 6 x f32 (color, opacity, x, y, size, turn). Wiping goes to the keeper and on to the others; the random
+splashes are made by the keeper only. 108 `ASK`: a player who came asks for the strokes of the last two minutes, which the world they got may lack.
+
+## What TVs and radios play (message 109; since 0.10.3)
+
+`STATE`: s1 name of the player inside the game, s1 the thing it was started on, s2 file or link, u8 is a link, u8 plays, u8 what comes next, f32 volume (-1: not
+told), f32 second, f32 length. From whoever has the page open to the keeper, from the keeper to all at every change and every 5 s. Files are not sent:
+only a file or link in the player's own list is ever opened. Rules in `media_core.lua`.
+
+## Blows (message 110; since 0.10.3)
+
+`HURT`: u8 player, f32 damage, 3 x f32 push. To the host the player is the one who is hit, from the host the one who struck. The copy of whoever strikes decides
+who was hit; the host checks that both live, are in the same level and near each other. Shots and blasts need no message: every copy runs them for its own player.
+
+## Power cords and discs (since 0.10.3)
+
+In the state of loose objects (55 to 60) `plug=<kind>:<who>:<which>` after the `|` says where a cord is plugged in, `plug=-` that it hangs loose.

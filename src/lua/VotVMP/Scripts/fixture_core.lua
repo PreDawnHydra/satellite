@@ -46,7 +46,7 @@ F.hash = hash
 function F.new(cfg)
   local self = setmetatable({ host = cfg.host, me = cfg.me, w = cfg.world, tx = cfg.send, log = cfg.log or function() end,
     what = cfg.what or "fixtures", base = cfg.base or F.HELLO, list = {}, by_name = {}, near = {}, near_at = -math.huge,
-    n_i = 0, f_i = 0, watched = {}, frame = 0, no = 0, peers = {}, telling = {}, stats = { reported = 0, applied = 0, put_back = 0 } }, Core)
+    n_i = 0, f_i = 0, a_i = 0, always = {}, watched = {}, frame = 0, no = 0, peers = {}, telling = {}, stats = { reported = 0, applied = 0, put_back = 0 } }, Core)
   for i = 1, self.w.count and self.w.count() or 0 do
     local name, pos = self.w.info(i)
     if name then self:add(i, name, pos) end
@@ -69,6 +69,13 @@ function Core:remove(name)
   self.list[f.slot], last.slot = last, f.slot
   self.list[#self.list] = nil
   self.by_name[name], f.gone = nil, true
+end
+
+-- For the few things that are changed without being looked at (a cable is plugged in at its other end): these are gone through
+-- all the time, wherever they are.
+function Core:look_often(name)
+  local f = self.by_name[name]
+  if f and not f.often then f.often = true; self.always[#self.always + 1] = f end
 end
 
 -- Joined copy: something appeared while playing. Make sure it is in the state the host's one is in.
@@ -166,6 +173,11 @@ function Core:update(now)
     self.n_i = self.n_i % #self.near + 1
     local f = self.near[self.n_i]
     if not f.gone then check(self, f, now) end
+  end
+  if #self.always > 0 then
+    self.a_i = self.a_i % #self.always + 1
+    local f = self.always[self.a_i]
+    if f.gone then table.remove(self.always, self.a_i) else check(self, f, now) end
   end
   for _ = 1, math.min(#self.list, C.FAR_PER_FRAME) do
     self.f_i = self.f_i % #self.list + 1

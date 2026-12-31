@@ -310,6 +310,17 @@ function G.clock_drive(day, day_number, total)
   if ss.savedtime.Z ~= day_number then ss.savedtime.Z = day_number end
 end
 
+-- One of the game's own models or materials by its path, loaded if need be. nil: there is none.
+local assets = {}
+function G.asset(path)
+  if path == "" then return nil end
+  if U.valid(assets[path]) then return assets[path] end
+  local a = StaticFindObject(path)
+  if not U.valid(a) then pcall(LoadAsset, path); a = StaticFindObject(path) end
+  assets[path] = U.valid(a) and a or nil
+  return assets[path]
+end
+
 -- Shows a short toast using the game's own notification helper (best effort).
 function G.toast(text)
   U.try("toast", function()

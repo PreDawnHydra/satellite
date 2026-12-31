@@ -17,7 +17,7 @@ return function(S)
   local M = { dead = {} }                -- dead = set of player numbers, the same on every copy
   local SAFE_AFTER_MS = 4000             -- nothing hurts a player who just came back
   local core                             -- host: the rules
-  local gates, gates_map
+  local gates, gates_map, blows
   local down                             -- this player is dead: { told =, items =, next_item =, count =, at = }
   local safe_until, ending
   local watching, camera                 -- player number, camera actor
@@ -36,7 +36,11 @@ return function(S)
       gates[i] = VotVMPGate_Add and VotVMPGate_Add(fn, "death", "death=0") or 0
       if gates[i] == 0 then U.log("life: cannot watch %s, a death would end this player's game", fn) end
     end
+    blows = VotVMPGate_Add and VotVMPGate_Add(T.blow.fn, "", "") or 0
+    if blows == 0 then U.log("life: cannot watch %s, players cannot strike each other", T.blow.fn) end
   end
+  -- How often this player has struck with what is in their hand since the last time this was asked (features/hurt.lua).
+  function M.swung() return gates and blows and blows ~= 0 and VotVMPGate_Hits(blows) or 0 end
   local struck
   -- Something ended this player's game in its own way (features/stage.lua): that is a death like any other.
   function M.strike(by) if not struck then U.log("life: caught by %s", by) end; struck = true end

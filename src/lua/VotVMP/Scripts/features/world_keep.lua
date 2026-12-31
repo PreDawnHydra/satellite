@@ -21,6 +21,7 @@ return function(S)
   local keep = { "GameMode", "gameInst", "Level", "subArea", "mainMap", "Version", "creationDate", "lastSavedDate", "Preview", "localGameRules",
     "allEvents", "I", "isReset", "NewVar_0", "def", "defCar", "emailsDef", "hold_def", "equipment_def", "beginEquipment_def" }
   for _, n in ipairs(T.player_save_properties) do keep[#keep + 1] = n end
+  for _, p in ipairs(T.pictures) do keep[#keep + 1] = p.name end
   for _, f in ipairs(T.shared_values) do if not f.where and f.kind ~= "host" then keep[#keep + 1] = f.name end end
   keep = table.concat(keep, ",")
 

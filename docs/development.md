@@ -386,3 +386,14 @@ their PC (2026-12-27, it took a hard stop): these copies run with the soft point
 
 - Measured on two drawn copies side by side (22 fps, 2026-12-27): a held key never dropped out (264 to 547 frames), of 100 taps of 50 to 90 ms 1 to 8 were lost, with and without
   the pointer guard. The mod takes about 2 ms of a 45 ms frame there.
+
+## Pictures, TVs, blows (0.10.3)
+- `StaticFindObject` tells upper from lower case in function names: `d_window_C:Canvas`, not `canvas`.
+- The game paints only one thing at a time (window, sheet of paper, signal): never paint while `M.page_open()` or `M.painting()`.
+- On Linux the game's own video player stands still after a jump, never reports the end of a file, and plays no plain sound file in a copy without
+  sound. `media_core.lua` gives up jumping after the first time (`no_seek`). To test radios without sound, give a video file the ending `.mp3`.
+- A TV only tunes in when it is made; a changed channel in its record needs `useChannel` (`tune` in `features/media.lua`). Posters and flags show a
+  new picture only after `shown_after`.
+- `FindAllOf` takes 30 ms in the big world: never on a timer. The game keeps lists of its own (`allTVs`), and `on_add` tells of new things.
+- To strike as the game does: `mainPlayer:ExecuteUbergraph_mainPlayer(387)`. Calling `attack` from Lua counts twice.
+- Not shared by choice: the files of a player's own videos, songs and pictures. Everybody needs them in their own folder.

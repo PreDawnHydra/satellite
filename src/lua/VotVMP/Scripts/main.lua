@@ -15,6 +15,7 @@ require("features.lifts")(S)                -- before objects: says what is on i
 S.objects = require("features.objects")(S)
 S.object_states = require("features.object_states")(S)
 S.life = require("features.life")(S)
+S.hurt = require("features.hurt")(S)
 require("features.sleep")(S)
 if VotVMPStage_Deep then VotVMPStage_Deep(table.concat(G.tables.stage_deep, ",")) end
 if VotVMPStage_Living then VotVMPStage_Living(table.concat(G.tables.stage_living, ",")) end
@@ -26,6 +27,9 @@ require("features.nudge")(S)
 S.share = require("features.share")(S)
 S.fixtures = require("features.fixtures")(S)
 require("features.rescue")(S)
+S.pictures = require("features.pictures")(S)
+S.windows = require("features.windows")(S)
+S.media = require("features.media")(S)
 S.fittings = require("features.fittings")(S)
 S.player_save = require("features.player_save")(S, S.world)
 S.world_keep = require("features.world_keep")(S)

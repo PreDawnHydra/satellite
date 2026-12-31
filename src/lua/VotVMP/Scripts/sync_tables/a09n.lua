@@ -28,6 +28,9 @@ return {
   typed_on = { passwordLock_C = true },                 -- things that take what is typed while they are looked at
   -- Every death goes through these; each has a switch called "death".
   death_functions = { "/Game/main/mainPlayer.mainPlayer_C:ragdollMode", "/Game/main/mainPlayer.mainPlayer_C:fallen" },
+  -- A blow with what is in the hand: the function, how far it reaches, and how hard it is.
+  blow = { fn = "/Game/main/mainPlayer.mainPlayer_C:attack", reach = "armLength", with = "weaponData",
+    damage = "damage_2_2BBE09C54B6F4950DED4C3A51636F41B", force = "force_12_D9A4F34E4676DD79D5E79C8B28F38D7C" },
   sleep_speed = 20, sleep_enough = 98,      -- how much faster the game runs while sleeping; a little below where it wakes the player
   vital_needs = { "food", "sleep" }, needs_after_death = 50,     -- nobody comes back only to starve at once
   -- Game helpers
@@ -69,11 +72,57 @@ return {
   fog_class = "weatherFogController_C",
   lightning_class = "/Game/objects/misc/lightningStrike.lightningStrike_C",
   -- Loose things whose record cannot be given to an existing one (it is made new, or drives or walks by itself).
-  object_states_not_shared = { "^dirthole", "^ragdoll", "^ATV_", "^prop_librarian", "^laptop_" },
+  object_states_not_shared = { "^dirthole", "^ragdoll", "^ATV_", "^prop_librarian" },
   -- Parts of things that swing on a hinge: shared like loose objects.
   hinges = { "^prop_swinger", "^prop_safeDoor", "^prop_bunkhouseDoor", "^prop_fridgeDoor", "^prop_microwaveDoor", "^prop_cargolift" },
   -- Parts of a record that say where such a door is: left out, the door is shared by itself.
-  record_left_out = { { "^prop_microwave_C", "vectors_46_%x+=%b(),?" } },
+  -- own: the thing cannot be loaded without that part, so this copy's own is put back in. The computer's: where keyboard, mouse and
+  -- the like stand.
+  record_left_out = { { "^prop_microwave_C", "vectors_46_%x+=%b(),?" }, { "^laptop_C$", "transforms_61_%x+=%b(),?", own = true } },
+  cord_pose = "vectors_46_%x+=%b(),?",          -- how the loose end of a power cord lies
+  -- Kinds that need more than their record when it is loaded into one that is already in use.
+  loading = {
+    laptop_C = {
+      before = function(G)                    -- its screen adds the saved blocks to those it already shows
+        local screen = G.gamemode().laptop
+        screen.vbox_floppyBuffer:ClearChildren()
+        VotVMPValue_Set(screen:GetAddress(), "bufferSlots", "", 0)
+      end,
+      after = function(G)                     -- the disc that is seen in the slot
+        local l = G.gamemode().laptop.laptop
+        local path = l.floppyType >= 0 and G.tables.disc_meshes[l.floppyType + 1]
+        local mesh = path and G.asset("/Game/meshes/" .. path)
+        if mesh then (l.zip and l.zipMesh or l.floppyMesh):SetStaticMesh(mesh) end      -- without a disc the game leaves the last one
+      end,
+    },
+  },
+  disc_meshes = { "floppies/floppys_floppy_R.floppys_floppy_R", "floppies/floppys_floppy_G.floppys_floppy_G", "floppies/floppys_floppy_Y.floppys_floppy_Y",
+    "floppies/floppys_floppy_Bl.floppys_floppy_Bl", "zipdrive/zipdrive.zipdrive", "floppies/floppys2_floppys_floppy_B.floppys2_floppys_floppy_B",
+    "floppies/floppys2_floppys_floppy_O.floppys2_floppys_floppy_O" },
+  -- Machines that take in what comes near: machine, what it takes, within how many cm, the flag that makes it refuse.
+  -- Things with a picture of the player's own that only show it when they are made: what makes them show it.
+  shown_after = { { "^prop_flag", "setTex" }, { "^prop_poster", "settex" } },
+  intakes = { { machine = "laptop_C", takes = "^prop_floppyDisc", near = 120, busy = "floppyProcess" } },
+  -- Lists of pictures in the save. goes_with: its places are those of that kind. textures: the game keeps them loaded in this list.
+  -- shown_by: things that show the picture their Index names, and the function that makes them load it (or a piece of its script).
+  -- page: this player's changes only count while that page is open, the game writes the picture again whenever it saves.
+  pictures = {
+    { name = "photos", textures = "photos" },
+    { name = "photos_phys", goes_with = 1, shown_by = "prop_photo_C", show = "loadImage" },
+    { name = "drawings", shown_by = "prop_paper_drawable_C", run = "ExecuteUbergraph_prop_paper_drawable", from = 506, page = "paperDraw" },
+  },
+  -- The big window that gets dirty: the function that adds a splash and how often (s), what paints it, and the two functions by which
+  -- a sponge's stroke is seen (see pictures.cpp). busy: while that is set the game paints nothing.
+  windows = { class = "d_window_C", splash = "dirtify", splash_every = 120, open = "cv", busy = { "analogPanels", "isPlayingSignal" },
+    dirt = "/Game/materials/unsorted/mat_cleanBrush_glassDirt.mat_cleanBrush_glassDirt",
+    brush = "/Game/objects/prop_sponge.prop_sponge_C:wash", canvas = "/Game/objects/d_window.d_window_C:Canvas" },
+  -- What TVs and radios play (see media_core.lua): where the game keeps the list of what this player has, and the page to choose on.
+  media = {
+    { class = "prop_tv2_C", all = "allTVs", list = "tvVids", page = "offlineTv", channel = "channel", screen = "dynmat", powered = "powered" },
+    { class = "prop_radio_internet_C", with = { "^prop_radio", "^ATV_" }, list = "radioLinks", page = "onlineRadio", volume = "MediaSound" },
+  },
+  media_name = "name_2_AFBEF17B412C528C122223A2DE2E4BF0", media_link = "link_4_B66EE4124079103E5E15E7B765EF9EDE",
+  media_is_url = "isUrl_7_1FB3BE1A435CF2A9593612ADD941B949", media_channel = "mediaChannel_(%d+)$",
   -- Switches the game does not save. set + call: write the flag, then call this. on/off: functions that do it.
   object_extra_flags = {
     { "^prop_cookingPad", "Active", call = "upd" }, { "^prop_bbq", "Active", call = "upd" }, { "^prop_sprinkler", "Active", call = "upd" },

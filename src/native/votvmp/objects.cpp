@@ -9,6 +9,7 @@
 #include "stage.hpp"
 #include "values.hpp"
 #include "fitting.hpp"
+#include "pictures.hpp"
 
 // Declared here instead of including Unreal/Hooks/Hooks.hpp, which drags in the detour library's headers.
 // Both are plain exports of UE4SS.dll.
@@ -275,6 +276,53 @@ namespace
 
 }
 
+// Power cords. A thing with a cord has a "cord" part of its own (obj_cord) that is plugged into a socket: one the level placed, or
+// one that is part of another thing. A socket is told apart by who it belongs to and by the name of that part.
+namespace
+{
+    template <typename T> T field(UObject* o, const wchar_t* name)
+    {
+        auto* p = o ? o->GetValuePtrByPropertyNameInChain<T>(name) : nullptr;
+        return p ? *p : T{};
+    }
+    bool usable(UObject* o)
+    {
+        if (!o) return false;
+        FUObjectItem* slot = UObjectArray::IndexToObject(o->GetInternalIndex());
+        return slot && *reinterpret_cast<UObject* const*>(slot) == o && !slot->IsUnreachable();
+    }
+    UObject* cord_of(UObject* actor) { UObject* c = field<UObject*>(actor, L"obj_cord"); return usable(c) ? c : nullptr; }
+    struct Socket { std::string kind, who, which; };            // "-" none, "L" the level's own, "O" part of a shared object, "A" part of something else
+    Socket describe_socket(UObject* s)
+    {
+        if (!usable(s)) return {"-", "", ""};
+        Call up(s, L"GetParentActor"), part(s, L"GetParentComponent");
+        UObject *owner = nullptr, *in = nullptr;
+        if (up) { up.run(); owner = up.get<UObject*>(L"ReturnValue"); }
+        if (part) { part.run(); in = part.get<UObject*>(L"ReturnValue"); }
+        if (!owner || !in) return {"L", "", to_utf8(s->GetName())};
+        auto it = g_by_actor.find(owner);
+        if (it != g_by_actor.end()) return {"O", std::to_string(it->second), to_utf8(in->GetName())};
+        return {"A", to_utf8(owner->GetName()), to_utf8(in->GetName())};
+    }
+    UObject* find_socket(const Socket& want)
+    {
+        Call c(default_object(L"/Script/Engine.Default__GameplayStatics"), L"GetAllActorsOfClass");
+        UObject *world = game_mode(), *cls = default_object(L"/Game/objects/cordSocket.cordSocket_C");
+        if (!c || !world || !cls) return nullptr;
+        c.set(L"WorldContextObject", world); c.set(L"ActorClass", cls); c.run();
+        FProperty* p = c.prop(L"OutActors");
+        auto* all = p ? reinterpret_cast<TArray<UObject*>*>(p->ContainerPtrToValuePtr<void>(c.data())) : nullptr;
+        for (int32 i = 0; all && i < all->Num(); ++i)
+        {
+            const Socket s = describe_socket((*all)[i]);
+            if (s.kind == want.kind && s.who == want.who && s.which == want.which) return (*all)[i];
+        }
+        return nullptr;
+    }
+    void unplug(UObject* cord) { Call c(cord, L"disconnect"); if (c) c.run(); }
+}
+
 namespace
 {
     // Gates: change a bool parameter of one of the game's own functions just before it runs, and note that it was
@@ -285,8 +333,9 @@ namespace
     {
         if (GetCurrentThreadId() != votvmp::stage_game_thread()) return;      // animation scripts also run on worker threads
         votvmp::stage_script_begins(object, stack);
-        if (g_gates.empty()) return;
         UObject* fn = reinterpret_cast<UObject*>(stack.Node());
+        votvmp::picture_script_begins(object, fn);
+        if (g_gates.empty()) return;
         for (Gate& g : g_gates)
         {
             if (g.fn != fn) continue;
@@ -325,13 +374,15 @@ namespace votvmp
         Hook::RegisterEndPlayPreCallback([](AActor* a, EEndPlayReason r) { on_end_play(a, r); });
     }
     bool is_saveable(UObject* actor) { return class_is_saveable(actor); }
-    void objects_shutdown() { stage_shutdown(); g_on = false; g_gates.clear(); g_watch.clear(); g_seen.clear(); g_fixtures.clear(); g_tracked.clear(); g_watched.clear(); g_dropped.clear(); g_limbs.clear(); g_no_limbs.clear(); g_by_actor.clear(); g_events.clear(); }
+    void objects_shutdown() { stage_shutdown(); pictures_shutdown(); g_on = false; g_gates.clear(); g_watch.clear(); g_seen.clear(); g_fixtures.clear(); g_tracked.clear(); g_watched.clear(); g_dropped.clear(); g_limbs.clear(); g_no_limbs.clear(); g_by_actor.clear(); g_events.clear(); }
 
     void register_object_api(const Lua& lua)
     {
         register_stage_api(lua);
         register_value_api(lua);
         register_fit_api(lua);
+        register_picture_api(lua);
+        register_media_api(lua);
         // VotVMPGate_Add(function path, "param" that has to be true or "", "param=0,param=1") -> number or 0
         lua.register_function("VotVMPGate_Add", [](const Lua& l) -> int {
             stage_note_thread();
@@ -932,6 +983,40 @@ namespace votvmp
             }
             l.set_bool(ok);
             return 1;
+        });
+        // VotVMPObj_Address(h) -> address or 0       for the VotVMPValue functions
+        lua.register_function("VotVMPObj_Address", [](const Lua& l) -> int {
+            Tracked* t = arg(l); l.set_integer(t ? reinterpret_cast<int64_t>(t->actor) : 0); return 1;
+        });
+        // VotVMPObj_Plug(h) -> kind, who, which      the socket its cord is in (see Socket); nothing for things without a cord
+        lua.register_function("VotVMPObj_Plug", [](const Lua& l) -> int {
+            Tracked* t = arg(l);
+            if (!t || !t->actor->GetPropertyByNameInChain(L"obj_cord")) return 0;
+            UObject* cord = cord_of(t->actor);
+            if (!cord) { l.set_string("?"); l.set_string(""); l.set_string(""); return 3; }      // not made yet
+            const Socket s = describe_socket(field<UObject*>(cord, L"socket"));
+            l.set_string(s.kind); l.set_string(s.who); l.set_string(s.which); return 3;
+        });
+        // VotVMPObj_SetPlug(h, kind, who, which) -> ok       plugs it in there, or out ("-")
+        lua.register_function("VotVMPObj_SetPlug", [](const Lua& l) -> int {
+            Tracked* t = arg(l);
+            Socket want; want.kind = std::string(l.get_string()); want.who = std::string(l.get_string()); want.which = std::string(l.get_string());
+            UObject* cord = t ? cord_of(t->actor) : nullptr;
+            bool ok = cord != nullptr;
+            if (ok)
+            {
+                UObject* in = field<UObject*>(cord, L"socket");
+                UObject* to = want.kind == "-" ? nullptr : find_socket(want);
+                if (want.kind != "-" && !to) ok = false;
+                else if (in != to || (to && field<UObject*>(to, L"cord") != cord))
+                {
+                    if (usable(in)) unplug(cord);
+                    UObject* other = field<UObject*>(to, L"cord");
+                    if (usable(other) && other != cord) unplug(other);
+                    if (Call c(to ? cord : nullptr, L"connect"); c) { c.set(L"socket", to); c.set_bool(L"load", false); c.run(); }
+                }
+            }
+            l.set_bool(ok); return 1;
         });
         // VotVMPObj_FromAddress(address) -> handle or 0       for objects Lua got from the game itself
         lua.register_function("VotVMPObj_FromAddress", [](const Lua& l) -> int {

@@ -36,12 +36,21 @@ return function(S)
   -- container is told about before its contents are looked at.
   local boxes = {}
   local left_out = {}
+  local corded = {}                              -- class -> does it have a power cord
   local function without(class, text)
     if left_out[class] == nil then
       left_out[class] = false
-      for _, e in ipairs(T.record_left_out) do if class:match("([^%.]+)$"):find(e[1]) then left_out[class] = e[2] end end
+      for _, e in ipairs(T.record_left_out) do if class:match("([^%.]+)$"):find(e[1]) then left_out[class] = e end end
     end
-    return left_out[class] and text:gsub(left_out[class], "") or text
+    if corded[class] then text = text:gsub(T.cord_pose, "") end                -- hangs a little differently on every copy
+    return left_out[class] and text:gsub(left_out[class][2], "") or text
+  end
+  -- What was left out, from this copy's own record, for kinds that cannot be loaded without it.
+  local function own_part(class, text)
+    local e = left_out[class]
+    local a = e and e.own and text:match((e[2]:gsub(",%?$", "")))
+    local b = corded[class] and text:match((T.cord_pose:gsub(",%?$", "")))
+    return (a and "," .. a or "") .. (b and "," .. b or "")
   end
   local function is_box(h, o)
     if o and o.items then return true end
@@ -77,13 +86,54 @@ return function(S)
     end
     return extra_kinds[class]
   end
+  -- Where its cord is plugged in, as something that means the same on every copy. nil: it has no cord.
+  local function plug_of(h, o)
+    if corded[o.class] == false then return nil end
+    local kind, who, which = VotVMPObj_Plug(h)
+    corded[o.class] = kind ~= nil
+    if kind and M.core then M.core:look_often(tostring(o.id)) end
+    if not kind or kind == "?" then return nil end                             -- "?": the cord is made a moment after the thing
+    if kind == "O" then
+      local other = objects().by_h[tonumber(who)]
+      if not other then return nil end
+      who = tostring(other.id)
+    end
+    return kind == "-" and "-" or kind .. ":" .. who .. ":" .. which
+  end
+  local function has_extra(o) return extra_of(o.class) or corded[o.class] ~= false end
+  local to_plug = {}                             -- number -> socket that is not there yet, or cord that is not
+  local function apply_plug(h, o, want)
+    to_plug[o.id] = nil
+    if not want or plug_of(h, o) == want then return true end
+    local kind, who, which = want:match("^(%a):([^:]*):([^:]*)$")
+    local there = true
+    if kind == "O" then
+      local other = objects().by_id[tonumber(who)]
+      there = other and other.h
+      who = tostring(there)
+    end
+    return there and VotVMPObj_SetPlug(h, kind or "-", who or "", which or "") or false
+  end
+  local function plug_later(now)
+    for id, w in pairs(to_plug) do
+      local o = objects().by_id[id]
+      if now >= w.at then
+        if not o or not o.h or apply_plug(o.h, o, w.want) or w.left <= 0 then to_plug[id] = nil
+        else to_plug[id] = { want = w.want, at = now + 1000, left = w.left - 1 } end
+      end
+    end
+  end
   local function with_extra(h, o, state)
     local list, t = o and extra_of(o.class), {}
-    if not list then return state end
-    for i, e in ipairs(list) do t[i] = e[2] .. "=" .. (VotVMPObj_Flag(h, e[2]) and 1 or 0) end
+    for i, e in ipairs(list or {}) do t[i] = e[2] .. "=" .. (VotVMPObj_Flag(h, e[2]) and 1 or 0) end
+    local plug = o and plug_of(h, o)
+    if plug then t[#t + 1] = "plug=" .. plug end
+    if #t == 0 then return state end
     return state .. "|" .. table.concat(t, ",")
   end
   local function apply_extra(h, o, text)
+    local plug = text and ("," .. text .. ","):match(",plug=([^,]*),")
+    if plug and not apply_plug(h, o, plug) then to_plug[o.id] = { want = plug, at = U.now_ms() + 1000, left = 30 } end
     for _, e in ipairs(text and extra_of(o.class) or {}) do
       local value = ("," .. text .. ","):match("," .. e[2] .. "=(%d),")
       if value and (VotVMPObj_Flag(h, e[2]) or false) ~= (value == "1") then
@@ -97,6 +147,7 @@ return function(S)
     end
   end
 
+  local EXTRA = "^(.*)|([%w_]+=[%w_=,:%-%.]*)$"
   local W = {}
   local sums = {}                                -- handle -> sum of the record when it was last taken apart
   function W.read(h)
@@ -106,10 +157,11 @@ return function(S)
     if not sum then sums[h] = nil; return nil end
     if o and is_part(o) then return with_extra(h, o, "") end
     local known = memory[h]
-    if known and sums[h] == sum and o and not extra_of(o.class) and not known.moving then return known.text end
+    if known and sums[h] == sum and o and not has_extra(o) and not known.moving then return known.text end
     sums[h] = sum
     local data = VotVMPObj_GetData(h)
     if not data then return nil end
+    if o then plug_of(h, o) end                          -- finds out whether it has a cord
     local _, state = split(o and without(o.class, data) or data, is_box(h, o))
     state = with_extra(h, o, state)
     local now = U.now_ms()
@@ -126,17 +178,25 @@ return function(S)
     local o = c and c.by_h[h]
     if not o then return end
     if is_part(o) then return apply_extra(h, o, state:match("|(.*)$")) end
+    plug_of(h, o)
     if not S.objects.host and W.near_enough(h, o, state) then
       local m = Drift.new(state, U.now_ms()); memory[h] = m
       return
     end
-    local id, have = split(without(o.class, VotVMPObj_GetData(h) or "()"), is_box(h, o))
+    local data = VotVMPObj_GetData(h) or "()"
+    local id, have = split(without(o.class, data), is_box(h, o))
     local whole = state
-    local record, extra = state:match("^(.*)|([%w_]+=%d[%w_=,]*)$")
+    local record, extra = state:match(EXTRA)
     state = record or state
     if is_box(h, o) then state = state:gsub("ints_30_%x+=%b(),?", "") end          -- whatever a sender may have left in
-    if state ~= have then VotVMPObj_LoadData(h, "(" .. id .. (state ~= "" and "," or "") .. state .. ")")
-    c:after_load(o) end                        -- loading sets up physics again; put it back the way it has to be
+    if state ~= have then
+      local kind = T.loading[o.class:match("([^%.]+)$")]
+      if kind then U.try("before loading", kind.before, G) end
+      VotVMPObj_LoadData(h, "(" .. id .. (state ~= "" and "," or "") .. state .. own_part(o.class, data) .. ")")
+      if kind then U.try("after loading", kind.after, G) end
+      for _, e in ipairs(T.shown_after) do if o.class:match("([^%.]+)$"):find(e[1]) then VotVMPObj_Call(h, e[2]) end end
+      c:after_load(o)                          -- loading sets up physics again; put it back the way it has to be
+    end
     apply_extra(h, o, extra)
     local _, now_state = split(without(o.class, VotVMPObj_GetData(h) or "()"), is_box(h, o))
     local m = Drift.new(with_extra(h, o, now_state), U.now_ms())
@@ -191,15 +251,59 @@ return function(S)
   local function send(to, data)
     if S.objects.host then S.to_player(to, data) else S.to_keeper(data) end
   end
+  -- Machines that take in what comes near them (discs) would do so on every copy, also with a thing another player holds or has
+  -- just taken out. Only the copy whose player does it may: elsewhere the machine is told that it is busy for that moment.
+  local arrived, busy = {}, {}                   -- number -> until when a new thing counts as somebody else's; machine -> its flag is ours
+  local intakes = {}
+  local function intake_of(class)
+    if intakes[class] == nil then
+      intakes[class] = false
+      for _, e in ipairs(T.intakes) do if class:match("([^%.]+)$"):find(e.takes) then intakes[class] = e end end
+    end
+    return intakes[class]
+  end
+  local function hold_intakes(now)
+    local c = objects()
+    local near = {}
+    local function look(o)
+      local e = o.h and intake_of(o.class)
+      local at = e and (o.cur or o.pose)
+      if not at then return end
+      for _, f in ipairs(M.core.list) do
+        local m = c.by_h[f.i]
+        local p = m and m.class:match("([^%.]+)$") == e.machine and (m.cur or m.pose)
+        if p and (p[1] - at[1]) ^ 2 + (p[2] - at[2]) ^ 2 + (p[3] - at[3]) ^ 2 < e.near ^ 2 then near[f.i] = e.busy end
+      end
+    end
+    for _, o in pairs(c.active) do if o.mode == "follow" then if intake_of(o.class) then arrived[o.id] = now + 1000 end end end
+    for id, till in pairs(arrived) do
+      local o = c.by_id[id]
+      if not o or now > till or o.mode == "mine" then arrived[id] = nil else look(o) end
+    end
+    for h, flag in pairs(near) do
+      if not busy[h] and not VotVMPObj_Flag(h, flag) then VotVMPObj_SetFlag(h, flag, true); busy[h] = flag end
+    end
+    for h, flag in pairs(busy) do if not near[h] then VotVMPObj_SetFlag(h, flag, false); busy[h] = nil end end
+  end
+
   local owner
-  local function stop() M.core, owner, memory = nil, nil, {} end
+  local function stop()
+    for h, flag in pairs(busy) do VotVMPObj_SetFlag(h, flag, false) end
+    M.core, owner, memory, to_plug, arrived, busy = nil, nil, {}, {}, {}, {}
+  end
   local function start(objs)
     owner = objs
     M.core = F.new({ host = S.objects.host, me = S.my_id, world = W, send = send, log = U.log, base = F.OBJECT_STATES, what = "object states" })
-    local function add(o) if o.h and shared(o.class) then M.core:add(o.h, tostring(o.id)) end end
+    local function add(o)
+      if not o.h or not shared(o.class) then return end
+      M.core:add(o.h, tostring(o.id))
+      for _, e in ipairs(T.intakes) do if o.class:match("([^%.]+)$") == e.machine then M.core:look_often(tostring(o.id)) end end
+    end
     for _, o in pairs(objs.by_id) do add(o) end
-    objs.on_add = function(o) if M.core then add(o); M.core:refresh(tostring(o.id)) end end
-    objs.on_drop = function(o) if M.core then M.core:remove(tostring(o.id)); if o.h then memory[o.h] = nil end end end
+    objs.on_add = function(o) if S.media then S.media.came(o.class) end
+      if M.core then add(o); M.core:refresh(tostring(o.id)) end
+      if o.owner ~= S.my_id and intake_of(o.class) and M.core then local now = U.now_ms(); arrived[o.id] = now + 1500; hold_intakes(now) end end
+    objs.on_drop = function(o) if M.core then M.core:remove(tostring(o.id)); if o.h then memory[o.h], busy[o.h] = nil, nil end end end
   end
 
   local messages = {}
@@ -229,6 +333,8 @@ return function(S)
       end
       if not S.objects.host and not M.core.shared and now - asked_at > 4000 then asked_at = now; send(nil, string.pack("<B", F.OBJECT_STATES)) end
       M.core:update(now)
+      if next(to_plug) then plug_later(now) end
+      hold_intakes(now)
       if S.objects.host then retell_one(now) end
     end,
   })

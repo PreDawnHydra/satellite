@@ -54,15 +54,7 @@ return function(S)
     return h
   end
 
-  local assets = {}
-  local function asset(path)
-    if path == "" then return nil end
-    if U.valid(assets[path]) then return assets[path] end
-    local a = StaticFindObject(path)
-    if not U.valid(a) then pcall(LoadAsset, path); a = StaticFindObject(path) end
-    assets[path] = U.valid(a) and a or nil
-    return assets[path]
-  end
+  local asset = G.asset
   local function part(actor, class, parent, bone)
     local c = actor:AddComponentByClass(StaticFindObject("/Script/Engine." .. class), true, { Rotation = IDENT, Translation = { X = 0, Y = 0, Z = 0 }, Scale3D = ONE }, false)
     if not U.valid(c) then return nil end
