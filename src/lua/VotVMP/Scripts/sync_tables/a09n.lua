@@ -14,6 +14,9 @@ return {
   nameplate_height = 105.0,
   walk_pace = 1.1,                    -- how much quicker feet go than in the game, whose steps are too few and short for its speed
   foot_bones = { "foot_R", "foot_L" }, sound_falloff = "/Game/audio/misc/att_default.att_default",
+  use_functions = { "player_use", "playerUsedOn", "actionOptionIndex", "playerTryToGrab", "playerTryToHold", "playerGrabbed", "beginHoldingObject",
+    "playerHandUse_LMB", "playerHandUse_RMB", "playerHitWith", "thrown" },
+  near_falloff = "/Game/audio/misc/att_small.att_small",        -- for clicks and beeps that come without one of their own
   own_bodies = { "mesh_playerVisible", "Mesh" }, own_pivot = "pmPivot",     -- what the player sees of themself, and what mirrors and cameras see
   swim_depth = 20,                    -- how far the water has to reach above the player's middle to swim
   ladder_class = "ladder_C", rung_offset = 25, rung_spacing = 50,          -- the lowest rung above a ladder's foot, and the next ones
@@ -74,7 +77,7 @@ return {
   -- Loose things whose record cannot be given to an existing one (it is made new, or drives or walks by itself).
   object_states_not_shared = { "^dirthole", "^ragdoll", "^ATV_", "^prop_librarian" },
   -- Parts of things that swing on a hinge: shared like loose objects.
-  hinges = { "^prop_swinger", "^prop_safeDoor", "^prop_bunkhouseDoor", "^prop_fridgeDoor", "^prop_microwaveDoor", "^prop_cargolift" },
+  hinges = { "^prop_swinger", "^prop_safeDoor", "^prop_bunkhouseD[oO]or", "^prop_fridgeDoor", "^prop_microwaveDoor", "^prop_cargolift" },
   -- Parts of a record that say where such a door is: left out, the door is shared by itself.
   -- own: the thing cannot be loaded without that part, so this copy's own is put back in. The computer's: where keyboard, mouse and
   -- the like stand.
@@ -103,6 +106,9 @@ return {
   -- Things with a picture of the player's own that only show it when they are made: what makes them show it.
   shown_after = { { "^prop_flag", "setTex" }, { "^prop_poster", "settex" } },
   intakes = { { machine = "laptop_C", takes = "^prop_floppyDisc", near = 120, busy = "floppyProcess" } },
+  -- Things that sit in a slot, which has to hear when another player takes them out: what, where it keeps its slot, the slot's
+  -- function for it, the flag that keeps the next one out, how many cm away it has left.
+  slots = { { takes = "^prop_drive_C", slot = "slot", out = "drivePulledOut", flag = "isRecentlyDetached", far = 25 } },
   -- Lists of pictures in the save. goes_with: its places are those of that kind. textures: the game keeps them loaded in this list.
   -- shown_by: things that show the picture their Index names, and the function that makes them load it (or a piece of its script).
   -- page: this player's changes only count while that page is open, the game writes the picture again whenever it saves.
@@ -123,12 +129,17 @@ return {
   },
   media_name = "name_2_AFBEF17B412C528C122223A2DE2E4BF0", media_link = "link_4_B66EE4124079103E5E15E7B765EF9EDE",
   media_is_url = "isUrl_7_1FB3BE1A435CF2A9593612ADD941B949", media_channel = "mediaChannel_(%d+)$",
-  -- Switches the game does not save. set + call: write the flag, then call this. on/off: functions that do it.
+  -- Switches the game does not save. set + call: write the flag, then call this. on/off: functions that do it, clear: a flag to switch off after that.
   object_extra_flags = {
     { "^prop_cookingPad", "Active", call = "upd" }, { "^prop_bbq", "Active", call = "upd" }, { "^prop_sprinkler", "Active", call = "upd" },
     { "^prop_microwave_C", "opened", on = "openDoor", off = "closeDoor" },
     -- set + line: write the flag and run that little animation of the object
-    { "^prop_swinger", "Locked" }, { "^prop_safeDoor", "Locked" }, { "^prop_safeDoor", "opened" },
+    -- Doors, lids: the lock, then the latch. A door whose latch is shut here pulls itself closed, and then for everybody.
+    { "^prop_swinger", "Locked" }, { "^prop_swinger", "opened", on = "open", off = "close", clear = "swinged" },
+    { "^prop_safeDoor", "Locked" }, { "^prop_safeDoor", "opened", on = "open", off = "close", clear = "swinged" },
+    { "^prop_bunkhouseD[oO]or", "Locked" }, { "^prop_bunkhouseD[oO]or", "opened", on = "open", off = "close", clear = "swinged" },
+    { "^prop_fridgeDoor", "Locked" }, { "^prop_fridgeDoor", "opened", on = "open", off = "close", clear = "swinged" },
+    { "^prop_microwaveDoor", "Locked" }, { "^prop_microwaveDoor", "opened", on = "open", off = "close", clear = "swinged" },
     { "^growingPlant", "hideDirt", call = "UserConstructionScript" },
     { "^cremator", "isClosed" }, { "^cremator", "isActive", line = "handleLimeline", call = "upd" }, { "^cremator", "pouring", call = "updPour" },
   },
@@ -138,10 +149,20 @@ return {
   fittings = {
     { class = "locker_C", fields = { "opened", "head", "blockedBy" }, show = { opened = { on = { "a:Play" }, off = { "a:Reverse" } } } },
     { class = "droneConsole_C", fields = { "opened" }, show = { opened = { on = { "a:Play", "setButtonsCollision", "audio_door:Play|StartTime=0" }, off = { "a:Reverse", "setButtonsCollision", "audio_door:Play|StartTime=0" } } } },
+    -- the cap over the button that deletes a signal: shut, the button behind it cannot be reached
+    { class = "analogDScreenTest_C", fields = { "capOpened" }, show = { capOpened = {
+      on = { "Cap:K2_SetRelativeRotation|NewRotation=(Pitch=0,Yaw=0,Roll=-90)", "button_downl_delSig:SetCollisionEnabled|NewType=QueryAndPhysics" },
+      off = { "Cap:K2_SetRelativeRotation|NewRotation=(Pitch=0,Yaw=0,Roll=0)", "button_downl_delSig:SetCollisionEnabled|NewType=PhysicsOnly" } } } },
     { class = "signalDriveEraser_C", fields = { "processing" }, show = { processing = { on = { "audio_begin:Play|StartTime=0", "driverwiperDynamic:SetPlayRate|Rate=1" }, off = { "driverwiperDynamic:SetPlayRate|Rate=0" } } } },
     { class = "TheDoor_C", fields = { "moveDir" }, show = { moveDir = { on = { "open" }, off = { "close" } } } },
     { class = "dirthole_rake_C", vanishes = true },
+    -- which way the lever points; the lamps are fixtures
+    { class = "lightswitch_C", fields = { "a" }, show = { a = {
+      on = { "Cube:SetStaticMesh|NewMesh=StaticMesh'/Game/meshes/lightswitch/lswitch_on.lswitch_on'" },
+      off = { "Cube:SetStaticMesh|NewMesh=StaticMesh'/Game/meshes/lightswitch/lswitch_off.lswitch_off'" } } } },
   },
+  -- Things that turn into another thing when they hit something (object_core.lua, "restless").
+  turns_when_hit = { prop_garbageClump_C = true },
   -- Lifts (features/lifts.lua). platform: the part that carries things. press: what pressing the button is to the game.
   -- wide, low, high: how far around the platform's middle something counts as standing on it. behind: this far below or above
   -- its point it is held up for good, whatever the reason.
@@ -177,6 +198,11 @@ return {
   },
   vehicle_wear = { "fuel", "battery", "health", "tires", "tiresDurability", "dirt" },
   sky_class = "spaceRenderer_C", desk_get = "gatherData", desk_set = "setData",
+  -- The desk while it is used (features/desk.lua).
+  dishes_function = "/Game/test/analogDScreenTest.analogDScreenTest_C:dishesStop",
+  desk_running = { "^comp_progress", "^DL_resPercent", "^DL_poFilterOffset", "^DL_FrFilterOffset" },
+  signal_fields = { object = "object_29_E761FBB84E89C2B5F7FEC98F5EB54F9E", size = "size_4_C0BC00CB4E2BC1C588F54A9817B305BC",
+    decoded = "decoded_5_A9CAC26F480C342A406FFFB77DD0AB68", level = "level_8_986E7CB3437BFD9FC9F6DF824C794EA8" },
   -- New signals in the sky are rolled on the host only.
   sky_function = "/Game/objects/spaceRenderer.spaceRenderer_C:spawnSignal",
   -- What the clock sets off by the hour: on the host only (a joined copy would place the daily order a second time).
@@ -211,7 +237,7 @@ return {
   stage_standing = { "drone_C", "stepper_C", "transformerMGPanel_C" },
   nudged = { { class = "windturbine_C", fields = { "rot", "targetRot", "headRotation", "bladesMomentum", "mult" } } },     -- features/nudge.lua       -- not creatures, but they travel by themselves
   -- Belongs to one player's own body or screen, or is synced elsewhere.
-  stage_never = { "^playerRagdoll", "^effect_", "^weatherFogController", "^lightningStrike", "^mainPlayer", "^ui_", "Widget", "^NewBlueprint41" },
+  stage_never = { "^playerRagdoll", "^playerSleepingPawn", "^effect_", "^weatherFogController", "^lightningStrike", "^mainPlayer", "^ui_", "Widget", "^NewBlueprint41" },
   objects_never = { "^effect_" },                    -- conditions of a player's body, saved with the player
   -- Kinds whose numbers turn over or restart by chance: only their other fields tell a change.
   -- unless: place of a number in the record = how far it has to go up (or down, if negative) to be somebody's doing

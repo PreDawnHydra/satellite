@@ -62,7 +62,7 @@ local function session(players, n, net)
   end
   function s.check()
     for id, c in pairs(s.c) do for i = 1, n do
-      if c.w.s[i] ~= s.c[1].w.s[i] then error(c.w.name[i] .. " is " .. c.w.s[i] .. " on copy " .. id .. ", " .. s.c[1].w.s[i] .. " on the host", 2) end
+      if c.w.s[i] ~= s.c[1].w.s[i] then error(c.w.name[i] .. " is " .. c.w.s[i]:sub(-20) .. " on copy " .. id .. ", " .. s.c[1].w.s[i]:sub(-20) .. " on the host", 2) end
     end end
   end
   s.add(1); for id = 2, players do s.add(id) end
@@ -133,6 +133,17 @@ test("what a player uses is told at once, however much there is around", functio
   local w = s.c[2].w; for i = 1, 30 do w.pos[i] = { 5000 + i, 0, 0 } end
   w.pl = { 5000, 0, 0 }; s.run(3000); w.looked_at = function() return "switch7" end; s.run(200); w.toggle(7); s.run(400)
   assert(s.c[1].w.s[7] == w.s[7], "host has not heard")
+end)
+test("a state with a picture in it, far longer than any other, reaches everybody from a joined copy and from the host", function()
+  local s = session(3, 30)
+  s.c[2].w.pl = { 4000, 0, 0 }
+  local picture = string.rep("137,80,", 40000)                    -- 280 KB
+  s.c[2].w.s[4] = picture .. "a"
+  s.run(1500); s.check()
+  assert(s.c[3].w.s[4] == picture .. "a")
+  s.c[1].w.s[7] = picture .. "b"
+  s.run(1500); s.check()
+  assert(s.c[3].w.s[7] == picture .. "b")
 end)
 test("an undisturbed level sends nothing", function()
   local s = session(4, 500); s.sent = 0; s.run(20000); assert(s.sent == 0)

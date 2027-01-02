@@ -99,6 +99,12 @@ return function(S)
     local ok, _, kind, x, y, z, a, b, c, volume, pitch, path, far = pcall(string.unpack, "<BBffffffffs2s2", d)
     local what = ok and asset(path)
     if not what then return end
+    if kind >= 4 then                                           -- of a thing another player uses; often this copy's own makes it too
+      local was = VotVMPStage_Heard(path, x, y, z, kind == 5)
+      if M.trace_sounds then U.log("sound: told of %s late %s, %s", path, kind == 5, was and "made here already" or "played") end
+      if was then return end
+      kind = 1
+    end
     local gs, pc = G.gameplay_statics(), G.controller()
     local l, r = { X = x, Y = y, Z = z }, { Pitch = a, Yaw = b, Roll = c }
     if kind == 1 then gs:PlaySoundAtLocation(pc, what, l, r, volume, pitch, 0, far ~= "" and asset(far) or nil, nil, nil)
@@ -174,6 +180,12 @@ return function(S)
     local d = string.pack("<BBffffffffs2s2", St.CUE, tonumber(kind), tonumber(x), tonumber(y), tonumber(z), tonumber(a), tonumber(b), tonumber(c), tonumber(volume), tonumber(pitch), path, far)
     if keeping then S.to_level(d) else S.to_keeper(d) end
   end
+  -- A thing in the world that this copy's player uses made a sound.
+  function handle.sound(_, late, path, x, y, z, volume, pitch, far)
+    if M.trace_sounds then U.log("sound: %s late %s at %s %s %s", path, late, x, y, z) end
+    far = far ~= "-" and far or T.near_falloff
+    handle.cue(nil, late == "1" and 5 or 4, path, x, y, z, 0, 0, 0, volume, pitch, far)
+  end
   -- A sound that is part of something was started or stopped here.
   function handle.part(_, h, which, name, value)
     local o = M.core.by_h[tonumber(h)]
@@ -186,6 +198,20 @@ return function(S)
     local o = ok and id ~= 0 and M.core.items[id]
     if not ok or value ~= value or id ~= 0 and not (o and o.h and o.owner ~= S.my_id) then return end
     VotVMPStage_Part(o and o.h or 0, which, name, value)
+  end
+  -- What this player holds, pushes or has thrown: its knocks and creaks are theirs, for as long as it moves.
+  local busy_at = 0
+  local function keep_busy()
+    local objs, me = S.objects and S.objects.core, G.local_player()
+    if not objs or not me then return end
+    local n, address = 0, me:GetAddress()
+    for _, o in pairs(objs.active) do
+      if o.mode == "mine" and o.h then
+        local a = VotVMPObj_Address(o.h)
+        if a then VotVMPStage_Sounding(a, address, 900); n = n + 1 end
+        if n >= 16 then break end
+      end
+    end
   end
   -- Switches others may turn on something this copy only shows (T.stage_told): tell its owner.
   local told_at, telling = 0, {}
@@ -206,7 +232,7 @@ return function(S)
   function handle.out(_, class) if S.life then S.life.strike(short(class)) end end
   function handle.gone(_, h) M.core:gone(tonumber(h)) end
   function handle.call(now, h, fn, params) M.core:touched(tonumber(h), fn, params, now) end
-  function handle.take(_, fn, params) if keeping and fn == "runEvent" then run_event(params) end end        -- a joined copy's own calendar is not followed
+  function handle.take(_, fn, params) if fn == "dishesStop" then return S.desk.dishes_stopped() end if keeping and fn == "runEvent" then run_event(params) end end        -- a joined copy's own calendar is not followed
 
   local function news(now)
     local lines, maker_line, done = {}, {}, {}
@@ -257,6 +283,7 @@ return function(S)
   -- What only the keeper's copy does by itself: the calendar, new signals, what the clock sets off.
   local function take_over_functions(host)
     if not VotVMPStage_Take(T.event_function) then U.log("stage: no events in this level") end
+    if S.desk and not VotVMPStage_Take(T.dishes_function) then U.log("stage: %s not found", T.dishes_function) end
     if not host then
       for _, fn in ipairs({ T.hourly_function, T.sky_function }) do if not VotVMPStage_Take(fn) then U.log("stage: %s not found", fn) end end
     else VotVMPStage_Lookers(table.concat(T.stage_lookers_near, ","), table.concat(T.stage_lookers_lot, ",")) end
@@ -277,6 +304,7 @@ return function(S)
     keeping = host
     local gm = G.gamemode()
     VotVMPStage_On(true, host and "" or table.concat(T.stage_host_only, ","), table.concat(Aware, ","), host)
+    VotVMPStage_WorldSounds(true, table.concat(T.use_functions, ","))
     map_of_core, asked_at, ready = map, now, host
     VotVMPStage_KeepPlaying(true)
     VotVMPStage_OwnUse(T.stage_own_use)
@@ -376,6 +404,7 @@ return function(S)
       if keeping then crowd() end
       M.core:update(now)
       tell_switches(now)
+      if now - busy_at > 400 then busy_at = now; keep_busy() end
     end,
   })
   return M

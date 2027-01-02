@@ -37,11 +37,14 @@ namespace
         Pose seen;                            // pose at the last moved() call
         bool fresh;                           // not yet reported by moved()
         bool followed{false};                 // moved along by the network just now
+        bool fastened{false};                 // and fastened to an open container when that began, at this place in it
+        Vec place{};
     };
     struct Event { uint8_t kind; uint32_t handle; uint8_t reason; };   // kind 1 = appeared, 2 = gone
 
     std::unordered_map<uint32_t, Tracked> g_tracked;
     std::unordered_map<UObject*, uint32_t> g_by_actor;
+    std::vector<uint32_t> g_open;             // carts, crates, shelves: what lies still in them is fastened by the game (see holder_of)
     struct Limb { UObject* part; float q[4]; Vec at; };
     std::unordered_map<uint32_t, std::vector<Limb>> g_limbs;     // by handle; only for things that have any
     std::unordered_map<UObject*, bool> g_no_limbs;               // classes known to be of one piece
@@ -94,6 +97,7 @@ namespace
         g_watched.push_back({h, actor, t.slot, {}, true, 0});
         find_limbs(h, actor);
         g_by_actor.emplace(actor, h);
+        if (actor->GetPropertyByNameInChain(L"itemsInside")) g_open.push_back(h);
         return h;
     }
 
@@ -164,6 +168,72 @@ namespace
         c.run();
         auto* p = CastField<FBoolProperty>(c.prop(L"ReturnValue"));
         return p && p->GetPropertyValue(p->ContainerPtrToValuePtr<void>(c.data()));
+    }
+
+    // ---- things in an open container --------------------------------------------------------------------------
+    // What lies still in a trash cart is marked as frozen by the game and welded to it. When one of them is knocked or the cart
+    // tips over, all of it comes loose. Welded, a thing has no body of its own: its speed, its sleep and its weight are those of
+    // the cart. Putting it to sleep stops the cart. Giving it weight tears it off without the game noticing: it stays marked, so
+    // nobody can take it any more, and is fastened and listed again and again. So none of that is done to what is fastened, and
+    // it is let go of the way the game does it.
+    UObject* holder_of(UObject* root)
+    {
+        auto** parent = root ? root->GetValuePtrByPropertyNameInChain<UObject*>(L"AttachParent") : nullptr;
+        UObject* box = parent && *parent ? (*parent)->GetOuterPrivate() : nullptr;
+        return box && box->GetPropertyByNameInChain(L"itemsInside") && box->GetFunctionByNameInChain(L"propAwoken") ? box : nullptr;
+    }
+    void set_simulating(UObject* root, bool on) { Call c(root, L"SetSimulatePhysics"); if (c) { c.set_bool(L"bSimulate", on); c.run(); } }
+    Vec place_in(UObject* root) { auto* at = root->GetValuePtrByPropertyNameInChain<Vec>(L"RelativeLocation"); return at ? *at : Vec{}; }
+    float apart(const Vec& a, const Vec& b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)); }
+    // The container that still lists it, fastened or torn off.
+    UObject* lister_of(UObject* actor)
+    {
+        for (uint32_t h : g_open)
+        {
+            auto it = g_tracked.find(h);
+            if (it == g_tracked.end() || *reinterpret_cast<UObject* const*>(it->second.slot) != it->second.actor) continue;
+            auto* list = it->second.actor->GetValuePtrByPropertyNameInChain<TArray<UObject*>>(L"itemsInside");
+            if (list) for (int i = 0; i < list->Num(); ++i) if ((*list)[i] == actor) return it->second.actor;
+        }
+        return nullptr;
+    }
+    // Does the game fasten it, as soon as it sleeps where it is? The same question the game asks: in the box of a container that stands upright.
+    bool settles(UObject* actor, UObject* root)
+    {
+        if (holder_of(root)) return true;
+        Pose me; bool attached = false;
+        if (!read_pose(actor, me, attached)) return false;
+        for (size_t i = 0; i < g_open.size();)
+        {
+            auto it = g_tracked.find(g_open[i]);
+            if (it == g_tracked.end()) { g_open[i] = g_open.back(); g_open.pop_back(); continue; }
+            ++i;
+            UObject* box = it->second.actor; Pose at;
+            if (box == actor || *reinterpret_cast<UObject* const*>(it->second.slot) != box || !read_pose(box, at, attached)) continue;
+            if (apart(at.loc, me.loc) > 350 || std::cos(at.rot.x * 0.01745329f) * std::cos(at.rot.z * 0.01745329f) <= 0.5f) continue;
+            if (auto* held = CastField<FBoolProperty>(property(box, L"isHolding")); held && held->GetPropertyValue(held->ContainerPtrToValuePtr<void>(box))) continue;
+            auto** room = box->GetValuePtrByPropertyNameInChain<UObject*>(L"Box");
+            Call c(room ? *room : nullptr, L"IsOverlappingActor");
+            if (!c) continue;
+            c.set(L"Other", actor); c.run();
+            auto* yes = CastField<FBoolProperty>(c.prop(L"ReturnValue"));
+            if (yes && yes->GetPropertyValue(yes->ContainerPtrToValuePtr<void>(c.data()))) return true;
+        }
+        return false;
+    }
+    void let_loose(UObject* box)
+    {
+        std::vector<UObject*> in;
+        if (auto* list = box->GetValuePtrByPropertyNameInChain<TArray<UObject*>>(L"itemsInside")) for (int i = 0; i < list->Num(); ++i) in.push_back((*list)[i]);
+        { Call c(box, L"propAwoken"); if (c) c.run(); }
+        for (UObject* a : in)                     // the game gave them their weight back: not to those others are moving
+        {
+            auto it = g_by_actor.find(a);
+            if (it == g_by_actor.end()) continue;
+            auto t = g_tracked.find(it->second);
+            UObject* root;
+            if (t != g_tracked.end() && t->second.followed && *reinterpret_cast<UObject* const*>(t->second.slot) == a && physics_root(a, root) && simulating(root)) set_simulating(root, false);
+        }
     }
 
     // ---- things made of several bodies ------------------------------------------------------------------------
@@ -458,9 +528,7 @@ namespace votvmp
             Call c(a, L"getTriggerData");
             if (!c || !c.param(0)) return 0;
             c.run();
-            FString s;
-            c.param(0)->ExportTextItem(s, c.param(0)->ContainerPtrToValuePtr<void>(c.data()), nullptr, nullptr, 0, nullptr);
-            l.set_string(to_utf8(*s ? *s : L""));
+            l.set_string(to_utf8(to_text(c.param(0), c.param(0)->ContainerPtrToValuePtr<void>(c.data()))));
             return 1;
         });
         // VotVMPFix_Load(i, text) -> ok
@@ -468,7 +536,7 @@ namespace votvmp
             UObject* a = fixture(l);
             std::wstring text = to_wide(l.get_string());
             Call c(a, L"loadTriggerData");
-            bool ok = c && c.param(0) && c.param(0)->ImportText(text.c_str(), c.param(0)->ContainerPtrToValuePtr<void>(c.data()), 0, nullptr, nullptr);
+            bool ok = c && c.param(0) && from_text(c.param(0), c.param(0)->ContainerPtrToValuePtr<void>(c.data()), text);
             if (ok) c.run();
             l.set_bool(ok);
             return 1;
@@ -492,7 +560,7 @@ namespace votvmp
         lua.register_function("VotVMPFix_Flag", [](const Lua& l) -> int {
             UObject* a = fixture(l);
             std::wstring name = to_wide(l.get_string());
-            auto* b = a ? CastField<FBoolProperty>(a->GetPropertyByNameInChain(name.c_str())) : nullptr;
+            auto* b = CastField<FBoolProperty>(property(a, name));
             if (!b) return 0;
             l.set_bool(b->GetPropertyValue(b->ContainerPtrToValuePtr<void>(a)));
             return 1;
@@ -641,6 +709,7 @@ namespace votvmp
             UObject* root;
             if (!t) return 0;
             if (!physics_root(t->actor, root)) { l.set_bool(false); return 1; }
+            if (holder_of(root)) { l.set_bool(true); l.set_bool(false); for (int i = 0; i < 6; ++i) l.set_number(0); return 8; }   // it has weight, the cart bears it
             bool sim = simulating(root), awake = false;
             Vec v{}, w{};
             if (sim)
@@ -660,7 +729,19 @@ namespace votvmp
         lua.register_function("VotVMPObj_SetPose", [](const Lua& l) -> int {
             Tracked* t = arg(l);
             Pose p = pose_args(l);
-            if (t) { set_pose(t->actor, p); place_limbs(g_by_actor[t->actor], t->actor); bool a; read_pose(t->actor, t->seen, a); }
+            if (t)
+            {
+                set_pose(t->actor, p); place_limbs(g_by_actor[t->actor], t->actor); bool a; read_pose(t->actor, t->seen, a);
+                // Fastened here while others move it: it goes with the cart, until they have taken it out. (The cart itself may be
+                // one step behind or ahead.)
+                UObject* root;
+                if (t->followed && t->fastened && physics_root(t->actor, root))
+                {
+                    UObject* box = holder_of(root);
+                    if (!box) { t->fastened = false; if (simulating(root)) set_simulating(root, false); }
+                    else if (apart(place_in(root), t->place) > 40) { t->fastened = false; let_loose(box); }
+                }
+            }
             l.set_bool(t != nullptr);
             return 1;
         });
@@ -691,31 +772,60 @@ namespace votvmp
             if (l.get_bool()) place_limbs(it->first, t->actor);
             return 0;
         });
+        // VotVMPObj_Size(h) -> middle x y z, half length, width, height of its body, seen from the thing itself; nothing if unknown
+        lua.register_function("VotVMPObj_Size", [](const Lua& l) -> int {
+            Tracked* t = arg(l);
+            UObject* root; FTransform427 w;
+            if (!t || !physics_root(t->actor, root) || !world_of(root, w)) return 0;
+            auto** mesh = root->GetValuePtrByPropertyNameInChain<UObject*>(L"StaticMesh");
+            if (!mesh || !*mesh) return 0;
+            Call c(*mesh, L"GetBoundingBox");
+            if (!c) return 0;
+            c.run();
+            struct Box427 { Vec lo, hi; uint8_t valid; };
+            const Box427 b = c.get<Box427>(L"ReturnValue");
+            const float lo[3] = {b.lo.x, b.lo.y, b.lo.z}, hi[3] = {b.hi.x, b.hi.y, b.hi.z};
+            for (int i = 0; i < 3; ++i) l.set_number((lo[i] + hi[i]) / 2 * w.s[i]);
+            for (int i = 0; i < 3; ++i) l.set_number(std::fabs((hi[i] - lo[i]) / 2 * w.s[i]));
+            return 6;
+        });
         // VotVMPObj_SetSim(h, on) -> ok
         lua.register_function("VotVMPObj_SetSim", [](const Lua& l) -> int {
             Tracked* t = arg(l);
             bool on = l.get_bool();
             UObject* root;
             bool ok = t && physics_root(t->actor, root);
-            if (ok && simulating(root) != on) { Call c(root, L"SetSimulatePhysics"); c.set_bool(L"bSimulate", on); c.run(); hold_limbs(g_by_actor[t->actor], !on); }
+            if (ok && !holder_of(root) && simulating(root) != on) { set_simulating(root, on); hold_limbs(g_by_actor[t->actor], !on); }
             l.set_bool(ok);
             return 1;
         });
         // VotVMPObj_Follow(h, on)      on: moved along by the network, without physics of its own; off: the caller restores physics.
+        // VotVMPObj_Follow(h, false, true)      off because this copy moves it from now on
         // It stays solid. Let through, whatever leans on it here sinks into it, and a pile shared by two copies bursts apart as
         // soon as it is solid again. What it pushes on this copy is put back by the caller, the real push happens on the other copy.
         // (Never switch its collision to "queries only" either: the engine makes a new body for that, and whatever was joined to
         // the old one, the wheels of a vehicle, is loose from then on.)
         lua.register_function("VotVMPObj_Follow", [](const Lua& l) -> int {
             Tracked* t = arg(l);
-            bool on = l.get_bool();
+            bool on = l.get_bool(), ours = l.is_bool() && l.get_bool();
             UObject* root;
             if (!t || !physics_root(t->actor, root) || on == t->followed) return 0;
             t->followed = on;
+            // A door latches by itself when it is back in its frame. Only where it really moves: shown here a moment later it may seem to be.
+            if (t->actor->GetPropertyByNameInChain(L"swinged"))
+                if (Call c(t->actor, L"SetActorTickEnabled"); c) { c.set_bool(L"bEnabled", !on); c.run(); }
             // Knocks count only where it really moves: here it is pushed through things without giving way, which would break it.
             if (auto** hits = t->actor->GetValuePtrByPropertyNameInChain<UObject*>(L"physicsImpact"); hits && *hits)
-                if (auto* can = CastField<FBoolProperty>((*hits)->GetPropertyByNameInChain(L"canHit_0"))) can->SetPropertyValue(can->ContainerPtrToValuePtr<void>(*hits), !on);
-            if (on && simulating(root)) { Call c(root, L"SetSimulatePhysics"); c.set_bool(L"bSimulate", false); c.run(); hold_limbs(g_by_actor[t->actor], true); }
+                if (auto* can = CastField<FBoolProperty>(property(*hits, L"canHit_0"))) can->SetPropertyValue(can->ContainerPtrToValuePtr<void>(*hits), !on);
+            UObject* box = holder_of(root);
+            if (!on && box && t->fastened && apart(place_in(root), t->place) > 3)
+            {
+                if (ours) { Call c(root, L"K2_SetRelativeLocation"); if (c) { c.set(L"NewLocation", t->place); c.run(); } }      // shown late in a cart that rolls: back to its place
+                else { let_loose(box); box = nullptr; }                                                                        // it has come to rest somewhere else
+            }
+            t->fastened = on && box;
+            if (box) { t->place = place_in(root); return 0; }
+            if (on && simulating(root)) { set_simulating(root, false); hold_limbs(g_by_actor[t->actor], true); }
             return 0;
         });
         // VotVMPObj_Running(seconds the host has been running, 0 = this is the host or nobody is) -> seconds this copy has been running
@@ -733,9 +843,7 @@ namespace votvmp
             if (index == -2) return 0;
             l.set_integer(index);
             if (!e) return 1;
-            FString s;
-            inner->ExportTextItem(s, e, nullptr, nullptr, 0, nullptr);
-            std::wstring text = *s ? *s : L""; if (g_ahead != 0) restamp(text, [](double t) { return t + g_ahead; });
+            std::wstring text = to_text(inner, e); if (g_ahead != 0) restamp(text, [](double t) { return t + g_ahead; });
             l.set_string(to_utf8(text));
             return 2;
         });
@@ -749,7 +857,7 @@ namespace votvmp
             if (g_ahead != 0) restamp(text, [](double t) { return t - g_ahead; });
             if (e)
             {
-                ok = inner->ImportText(text.c_str(), e, 0, nullptr, nullptr) != nullptr;
+                ok = from_text(inner, e, text);
                 auto** comp = t->actor->GetValuePtrByPropertyNameInChain<UObject*>(L"propInventory");
                 { Call c(*comp, L"recalculateNames"); if (c) c.run(); }
                 { Call c(t->actor, L"updateVolumesAndMass"); if (c) c.run(); }
@@ -762,9 +870,7 @@ namespace votvmp
             FProperty* inner;
             void* e = stack_entry(static_cast<int32>(l.get_integer()), inner);
             if (!e) return 0;
-            FString s;
-            inner->ExportTextItem(s, e, nullptr, nullptr, 0, nullptr);
-            std::wstring text = *s ? *s : L""; if (g_ahead != 0) restamp(text, [](double t) { return t + g_ahead; });
+            std::wstring text = to_text(inner, e); if (g_ahead != 0) restamp(text, [](double t) { return t + g_ahead; });
             l.set_string(to_utf8(text));
             return 1;
         });
@@ -774,7 +880,7 @@ namespace votvmp
             FProperty* inner;
             void* e = stack_entry(index, inner);
             if (g_ahead != 0) restamp(text, [](double t) { return t - g_ahead; });
-            l.set_bool(e && inner->ImportText(text.c_str(), e, 0, nullptr, nullptr) != nullptr);
+            l.set_bool(e && from_text(inner, e, text));
             return 1;
         });
         // VotVMPObj_CopySave(address of an empty save object, "name,name,...", "entry,entry,...") -> ok
@@ -792,7 +898,7 @@ namespace votvmp
                 for (size_t a = 0; a < list.size();) { size_t b = list.find(L',', a); if (b == std::wstring::npos) b = list.size(); if (b > a) fn(list.substr(a, b - a)); a = b + 1; }
             };
             each(names, [&](const std::wstring& n) {
-                FProperty* p = from->GetPropertyByNameInChain(n.c_str());
+                FProperty* p = property(from, n);
                 if (p) p->CopyCompleteValue(p->ContainerPtrToValuePtr<void>(to), p->ContainerPtrToValuePtr<void>(from));
             });
             auto* stack = CastField<FArrayProperty>(from->GetPropertyByNameInChain(L"GObjStack"));
@@ -836,11 +942,21 @@ namespace votvmp
             return 1;
         });
         // VotVMPObj_SetVel(h, vx vy vz, wx wy wz)     also wakes the object
+        // VotVMPObj_Hits(handle, on): whether the game is told when it hits something
+        lua.register_function("VotVMPObj_Hits", [](const Lua& l) -> int {
+            Tracked* t = arg(l);
+            bool on = l.get_bool();
+            UObject* root;
+            if (!t || !physics_root(t->actor, root)) return 0;
+            Call c(root, L"SetNotifyRigidBodyCollision");
+            if (c) { c.set(L"bNewNotifyRigidBodyCollision", on); c.run(); }
+            return 0;
+        });
         lua.register_function("VotVMPObj_SetVel", [](const Lua& l) -> int {
             Tracked* t = arg(l);
             Pose p = pose_args(l);
             UObject* root;
-            if (!t || !physics_root(t->actor, root) || !simulating(root)) return 0;
+            if (!t || !physics_root(t->actor, root) || holder_of(root) || !simulating(root)) return 0;
             { Call c(root, L"SetPhysicsLinearVelocity"); if (c) { c.set(L"NewVel", p.loc); c.run(); } }
             { Call c(root, L"SetPhysicsAngularVelocityInDegrees"); if (c) { c.set(L"NewAngVel", p.rot); c.run(); } }
             return 0;
@@ -849,7 +965,7 @@ namespace votvmp
         lua.register_function("VotVMPObj_Sleep", [](const Lua& l) -> int {
             Tracked* t = arg(l);
             UObject* root;
-            if (!t || !physics_root(t->actor, root) || !simulating(root)) return 0;
+            if (!t || !physics_root(t->actor, root) || holder_of(root) || !simulating(root)) return 0;
             // With everything joined to it: a body that sleeps between wheels that are awake stays stuck where it is for
             // seconds while somebody lifts it, and only the wheels come along.
             auto still = [](UObject* part) {
@@ -863,12 +979,29 @@ namespace votvmp
             if (limbs != g_limbs.end()) for (Limb& l2 : limbs->second) { Call c(l2.part, L"PutRigidBodyToSleep"); if (c) c.run(); }
             return 0;
         });
+        // VotVMPObj_Settles(h) -> does the game itself hold it where it lies, now or as soon as it sleeps
+        lua.register_function("VotVMPObj_Settles", [](const Lua& l) -> int {
+            Tracked* t = arg(l);
+            UObject* root;
+            l.set_bool(t && physics_root(t->actor, root) && settles(t->actor, root));
+            return 1;
+        });
+        // VotVMPObj_Bears(h) -> nil: no open container; otherwise whether something is fastened in it
+        lua.register_function("VotVMPObj_Bears", [](const Lua& l) -> int {
+            Tracked* t = arg(l);
+            auto* list = t ? t->actor->GetValuePtrByPropertyNameInChain<TArray<UObject*>>(L"itemsInside") : nullptr;
+            if (!list) return 0;
+            l.set_bool(list->Num() > 0);
+            return 1;
+        });
         // VotVMPObj_Wake(h)       somebody has it in their hands: it moves at once, with everything joined to it. (Pulled at while asleep,
         // it would hang where it is until the pull is strong enough to tear it loose, and lose its wheels.)
         lua.register_function("VotVMPObj_Wake", [](const Lua& l) -> int {
             Tracked* t = arg(l);
             UObject* root;
-            if (!t || !physics_root(t->actor, root) || !simulating(root)) return 0;
+            if (!t || !physics_root(t->actor, root)) return 0;
+            if (UObject* box = lister_of(t->actor)) let_loose(box);          // taken out of a cart: all of it comes loose, as when it is knocked
+            if (holder_of(root) || !simulating(root)) return 0;
             auto wake = [](UObject* part) { Call c(part, L"WakeRigidBody"); if (c) c.run(); };
             wake(root);
             auto limbs = g_limbs.find(g_by_actor[t->actor]);
@@ -897,7 +1030,7 @@ namespace votvmp
         lua.register_function("VotVMPObj_Flag", [](const Lua& l) -> int {
             Tracked* t = arg(l);
             std::wstring name = to_wide(l.get_string());
-            auto* b = t ? CastField<FBoolProperty>(t->actor->GetPropertyByNameInChain(name.c_str())) : nullptr;
+            auto* b = CastField<FBoolProperty>(property(t ? t->actor : nullptr, name));
             if (!b) return 0;
             l.set_bool(b->GetPropertyValue(b->ContainerPtrToValuePtr<void>(t->actor)));
             return 1;
@@ -907,7 +1040,7 @@ namespace votvmp
             Tracked* t = arg(l);
             std::wstring name = to_wide(l.get_string());
             bool value = l.get_bool();
-            auto* b = t ? CastField<FBoolProperty>(t->actor->GetPropertyByNameInChain(name.c_str())) : nullptr;
+            auto* b = CastField<FBoolProperty>(property(t ? t->actor : nullptr, name));
             if (b) b->SetPropertyValue(b->ContainerPtrToValuePtr<void>(t->actor), value);
             l.set_bool(b != nullptr);
             return 1;
@@ -919,6 +1052,32 @@ namespace votvmp
             Call c(t ? t->actor : nullptr, fn.c_str());
             if (c) c.run();
             l.set_bool(static_cast<bool>(c));
+            return 1;
+        });
+        // VotVMPObj_LeaveSlot(h, slot property, function of the slot, its flag, cm) -> left
+        //   Another player took this thing out of the slot it sits in and carried it further than cm away: the slot here is told.
+        //   Its flag says that the thing is still right before it, which it never was on this copy, and would keep the next one out.
+        lua.register_function("VotVMPObj_LeaveSlot", [](const Lua& l) -> int {
+            Tracked* t = arg(l);
+            const std::wstring holder = to_wide(l.get_string()), fn = to_wide(l.get_string()), flag = to_wide(l.get_string());
+            const double far = l.get_number();
+            auto* p = CastField<FObjectProperty>(property(t ? t->actor : nullptr, holder));
+            UObject* slot = p ? *p->ContainerPtrToValuePtr<UObject*>(t->actor) : nullptr;
+            bool left = false;
+            Pose a, b;
+            bool held;
+            if (slot && !slot->IsUnreachable() && read_pose(t->actor, a, held) && read_pose(slot, b, held))
+            {
+                const double x = a.loc.x - b.loc.x, y = a.loc.y - b.loc.y, z = a.loc.z - b.loc.z;
+                if (x * x + y * y + z * z > far * far)
+                    if (Call c(slot, fn.c_str()); c)
+                    {
+                        c.run();
+                        if (auto* f = CastField<FBoolProperty>(property(slot, flag))) f->SetPropertyValue(f->ContainerPtrToValuePtr<void>(slot), false);
+                        left = true;
+                    }
+            }
+            l.set_bool(left);
             return 1;
         });
         // VotVMPObj_LoadData(h, text) -> ok       gives an existing object a saved state (its place stays)

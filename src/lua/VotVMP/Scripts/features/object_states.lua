@@ -137,7 +137,9 @@ return function(S)
     for _, e in ipairs(text and extra_of(o.class) or {}) do
       local value = ("," .. text .. ","):match("," .. e[2] .. "=(%d),")
       if value and (VotVMPObj_Flag(h, e[2]) or false) ~= (value == "1") then
-        if e.on then VotVMPObj_Call(h, value == "1" and e.on or e.off)
+        if e.on then
+          VotVMPObj_Call(h, value == "1" and e.on or e.off)
+          if e.clear then VotVMPObj_SetFlag(h, e.clear, false) end      -- left on, a door would latch again the moment it is opened
         else
           VotVMPObj_SetFlag(h, e[2], value == "1")
           if e.line then VotVMPObj_Timeline(h, e.line, value == "1") end
@@ -286,10 +288,29 @@ return function(S)
     for h, flag in pairs(busy) do if not near[h] then VotVMPObj_SetFlag(h, flag, false); busy[h] = nil end end
   end
 
+  -- Slots here do not notice that another player takes something out of them.
+  local slot_kinds, carried = {}, {}             -- class -> its entry or false; number -> until when it is looked at
+  local function slot_of(class)
+    if slot_kinds[class] == nil then
+      slot_kinds[class] = false
+      for _, e in ipairs(T.slots) do if class:match("([^%.]+)$"):find(e.takes) then slot_kinds[class] = e end end
+    end
+    return slot_kinds[class]
+  end
+  local function leave_slots(now)
+    local c = objects()
+    for id, o in pairs(c.active) do if o.mode == "follow" and slot_of(o.class) then carried[id] = now + 1000 end end
+    for id, till in pairs(carried) do
+      local o = c.by_id[id]
+      if not o or not o.h or o.mode == "mine" or now > till then carried[id] = nil
+      else local e = slot_of(o.class); VotVMPObj_LeaveSlot(o.h, e.slot, e.out, e.flag, e.far) end
+    end
+  end
+
   local owner
   local function stop()
     for h, flag in pairs(busy) do VotVMPObj_SetFlag(h, flag, false) end
-    M.core, owner, memory, to_plug, arrived, busy = nil, nil, {}, {}, {}, {}
+    M.core, owner, memory, to_plug, arrived, busy, carried = nil, nil, {}, {}, {}, {}, {}
   end
   local function start(objs)
     owner = objs
@@ -333,8 +354,10 @@ return function(S)
       end
       if not S.objects.host and not M.core.shared and now - asked_at > 4000 then asked_at = now; send(nil, string.pack("<B", F.OBJECT_STATES)) end
       M.core:update(now)
+      for id, o in pairs(objs.active) do if o.mode == "mine" and is_part(o) then M.core:look(tostring(id), now) end end
       if next(to_plug) then plug_later(now) end
       hold_intakes(now)
+      leave_slots(now)
       if S.objects.host then retell_one(now) end
     end,
   })

@@ -41,10 +41,13 @@ function World:box(h)
   if not a or not a.items then return nil end
   local t = {}
   for i, it in ipairs(a.items) do t[i] = ITEM:format(it.key, it.class) end
+  if a.blank then t[#t + 1] = "()" end
   return #t == 0 and "()" or "(obj_11_0A=(" .. table.concat(t, ",") .. "))"
 end
+-- like the engine: a list written as "field=()" is read as one blank item
 function World:set_box(h, items)
   local a = self.o[h]; a.items = {}
+  a.blank = self.stuck or require("contents").build("obj_11_0A", items):match("=%(%)%)$") ~= nil
   for i, it in ipairs(items) do local k, c = it.text:match('"([^"]*)",class="([^"]*)"'); a.items[i] = { key = k, class = c } end
 end
 local function to_items(items)
@@ -86,7 +89,28 @@ function World:kill(h, quiet)
   if self.grab == h then self.grab = nil end
   if not quiet then self.ev[#self.ev + 1] = { kind = "gone", h = h } end
 end
+-- A cart: 200 long, 120 wide, its top 60 high. What is over it lies on it and comes along with it.
+local CART = { 0, 0, 10, 100, 60, 30 }
+function World:size(h) local a = self.o[h]; return a and a.class == "cart" and { table.unpack(CART) } or nil end
+function World:cart_under(h)
+  local a = self.o[h]
+  for k, c in pairs(self.o) do
+    if c.class == "cart" and k ~= h and math.abs(a.p[1] - c.p[1]) < 100 and math.abs(a.p[2] - c.p[2]) < 60 and a.p[3] > 50 then return c end
+  end
+end
 function World:step(dt)
+  for h, a in pairs(self.o) do if a.class ~= "cart" then
+    local c = self:cart_under(h)
+    if c and a.sim and not a.follow and c.was and a.p[3] < 60 + HALF + 5 then
+      local dx, dy = c.p[1] - c.was[1], c.p[2] - c.was[2]
+      if dx * dx + dy * dy > 1e-6 and dx * dx + dy * dy < 100 ^ 2 then a.p[1], a.p[2], a.v[1], a.v[2], a.awake = a.p[1] + dx, a.p[2] + dy, 0, 0, true end      -- it does not slide
+    end
+  end end
+  for _, c in pairs(self.o) do if c.class == "cart" then c.was = { c.p[1], c.p[2] } end end
+  -- like the game's trash cart: what has weight and sleeps in it is fastened to it
+  if self.fastens then for h, a in pairs(self.o) do if a.class ~= "cart" then
+    if not self:cart_under(h) then a.fast = nil elseif a.sim and not a.follow and not a.awake then a.fast = true end
+  end end end
   for h, a in pairs(self.o) do
     if self.grab == h and a.sim and not a.follow then
       local t = { self.pl[1] + 120, self.pl[2], self.pl[3] + 40 }
@@ -107,7 +131,7 @@ function World:step(dt)
   for h, a in pairs(self.o) do
     if a.sim and not a.follow and a.awake then
       for k, b in pairs(self.o) do                 -- shove neighbours apart; ones being followed do not push
-        if k ~= h and not b.follow then
+        if k ~= h and not b.follow and a.class ~= "cart" and b.class ~= "cart" then
           local dx, dy, dz = b.p[1] - a.p[1], b.p[2] - a.p[2], b.p[3] - a.p[3]
           local d2 = dx * dx + dy * dy + dz * dz
           if d2 < RADIUS * RADIUS and d2 > 0.01 and b.sim then
@@ -121,9 +145,11 @@ function World:step(dt)
       if self.grab ~= h then a.v[3] = a.v[3] - 980 * dt end
       for i = 1, 3 do a.p[i] = a.p[i] + a.v[i] * dt * (1 + (rnd() - 0.5) * self.noise) end
       a.p[5] = a.p[5] + a.v[1] * dt * 0.3
-      if a.rock then self.t = (self.t or 0) + dt; a.v[1] = math.cos(self.t * 9) > 0 and 20 or -20 end
-      if a.p[3] <= HALF then
-        a.p[3], a.v[3] = HALF, 0
+      if a.tumble then a.p[4], a.p[5], a.awake = (a.p[4] + 300 * dt) % 180, (a.p[5] + 210 * dt) % 360, true end
+      if a.rock then self.t = (self.t or 0) + dt; local w = a.rock == true and 20 or a.rock; a.v[1] = math.cos(self.t * 9) > 0 and w or -w end
+      local floor = a.class ~= "cart" and self:cart_under(h) and 60 + HALF or HALF
+      if a.p[3] <= floor then
+        a.p[3], a.v[3] = floor, 0
         a.v[1], a.v[2] = a.v[1] * (1 - 4 * dt), a.v[2] * (1 - 4 * dt)
         if a.v[1] ^ 2 + a.v[2] ^ 2 < 25 and self.grab ~= h then a.v, a.awake = { 0, 0, 0 }, false end
       end
@@ -144,16 +170,35 @@ function World:unsettled() return false end
 function World:list() local l = {}; for h in pairs(self.o) do l[#l + 1] = h end; return l end
 function World:describe(h) local a = self.o[h]; return a and { class = a.class, key = a.key } end
 function World:pose(h) local a = self.o[h]; return a and { table.unpack(a.p) } end
-function World:sim(h) return self.o[h] and self.o[h].sim or false end
+function World:sim(h) local a = self.o[h]; return a and a.sim and not a.follow or false end      -- what follows has no physics of its own
 function World:set_pose(h, p)
   local a = self.o[h]; if not a then return end
   local d = math.sqrt(Pose.dist2(a.p, p))
   if d > self.maxstep then self.maxstep = d end
   a.p = { table.unpack(p) }; self.seen[h] = { table.unpack(p) }
 end
-function World:looked_at() return self.looks end
-function World:set_sim(h, on) if self.o[h] then self.o[h].sim = on end end
-function World:follow(h, on) if self.o[h] then self.o[h].follow = on; if on then self.o[h].v = { 0, 0, 0 } end end end
+-- like the game: asked when the eye falls on it, the answer is kept until the eye leaves it
+function World:looked_at()
+  if self.looks ~= self.looked or self.again then self.looked, self.again = self.looks, nil; self.usable = self.looks and self:sim(self.looks) or false end
+  return self.looks, self.usable
+end
+function World:look_again() self.again = true; self.asked = (self.asked or 0) + 1 end
+function World:set_sim(h, on)
+  local a = self.o[h]; if not a or a.fast then return end
+  if on and not a.sim and self.pops then a.p[3], a.awake = a.p[3] + 2, true end       -- it lay a hair too deep in its neighbour
+  a.sim = on
+end
+function World:loaded(h) for k, a in pairs(self.o) do if a.fast and self:cart_under(k) == self.o[h] then return true end end return false end
+function World:settles(h)
+  if not self.fastens or not self.o[h] then return false end
+  return self.o[h].class ~= "cart" and self:cart_under(h) ~= nil
+end
+function World:bears(h) if self.fastens and self.o[h] and self.o[h].class == "cart" then return self:loaded(h) end end
+function World:follow(h, on)                       -- takes its weight, like the game; whoever ends it has to give the weight back
+  local a = self.o[h]; if not a then return end
+  a.follow = on
+  if on then a.v = { 0, 0, 0 }; if not a.fast then a.sim = false end end
+end
 function World:sleep(h) local a = self.o[h]; if a then a.v, a.awake = { 0, 0, 0 }, false end end
 function World:wake(h) local a = self.o[h]; if a then a.awake, a.woken = true, (a.woken or 0) + 1 end end
 function World:set_vel(h, v) local a = self.o[h]; if a then a.v = { v[1], v[2], v[3] }; a.awake = true end end
@@ -165,6 +210,8 @@ function World:spawn(class, data, contents, p)
   return h
 end
 function World:destroy(h) self:kill(h, true) end
+function World.turns(_, class) return class == "clump" end
+function World:calm(h, on) if self.o[h] then self.o[h].calm = on or nil end end
 function World:player() return self.pl end
 function World:held() return self.grab and { [self.grab] = true } or {} end
 function World:drop_held() self.grab = nil end
@@ -477,6 +524,153 @@ test("dropping: the same object appears for everyone where it was thrown, and ca
   s:check(); s:check_items(n)
 end)
 
+test("thrown hard: what is already far away when the game has finished making it stays, and what it breaks into too", function()
+  local s = session({ objects = 10, players = 3, lag = 50, jitter = 80 })
+  local n = s:check_items()
+  local a = s.copies[2]
+  a.w.pl = { 0, 0, 0 }
+  a.w:pick(handle(a, "Key4")); s:run(1000)
+  local slow = s.now + 700
+  function a.w:unsettled() return s.now < slow end             -- the game takes its time over new things
+  a.core.w = setmetatable({ unsettled = function() return s.now < slow end }, { __index = a.core.w })
+  local h = a.w:throw(); a.w.o[h].v = { 6000, 0, 1500 }
+  s:run(600)
+  assert(a.w.o[h] and a.w.o[h].p[1] > 2500, "the test throws too short")
+  a.w.pl[3] = -500; s:run(9000)
+  s:check(); s:check_items(n)
+  a.w.pl = { a.w.o[h].p[1] - 100, a.w.o[h].p[2], 0 }
+  -- what flies breaks far away, on the thrower's copy
+  a.w:pick(h); s:run(500)
+  h = a.w:throw(); if not h then a.w.pl = { 0, 0, 0 } end
+  h = h or handle(a, "Key4"); a.w.o[h].v = { 6000, 0, 1500 }
+  s:run(700)
+  local at = a.w.o[h].p; assert(at[1] - a.w.pl[1] > 2500, "the second throw is too short")
+  a.w:make("shard", "Shard1", { at[1] + 50, at[2], at[3], 0, 0, 0 })
+  a.w.pl[3] = -500; s:run(9000)
+  s:check(); assert(handle(s.copies[1], "Shard1") and handle(s.copies[3], "Shard1"), "the shard is gone")
+end)
+
+test("a loaded cart: what one player puts on it while another pulls it is moved by the one who pulls, and stays on it", function()
+  for _, puller in ipairs({ 1, 2 }) do
+    local s = session({ objects = 4, players = 3, lag = 50, jitter = 40 })
+    local w = s.copies[1].w
+    local cart = w:make("cart", "Cart", { 3000, 0, 20, 0, 0, 0 })
+    for i = 1, 4 do w:make("bucket", "Load" .. i, { 2930 + i * 28, (i % 2) * 50 - 25, 80, 0, 0, 0 }) end
+    s:run(3000); s:check()
+    local a, b = s.copies[puller], s.copies[puller == 1 and 2 or 1]
+    local at = a.w.o[handle(a, "Cart")]
+    a.w.pl = { 2875, 0, 0 }; a.w.grab = handle(a, "Cart")
+    b.w.pl = { 2980, 300, 0 }
+    local put, two = nil, 0
+    s:run(6000, function(now)
+      a.w.pl[1] = a.w.pl[1] + 1.6                            -- a metre a second
+      local c = b.w.o[handle(b, "Cart")]
+      b.w.pl[1] = c.p[1] - 20
+      if not put and c.p[1] > 3100 then put = now; b.w:make("bucket", "Late", { c.p[1] + 78, c.p[2] + 25, 90, 0, 0, 0 }) end
+      if put and now - put > 1000 then                       -- by now one copy moves all of it
+        for i = 1, 5 do
+          local k = i < 5 and "Load" .. i or "Late"
+          local h = handle(a, k); local o = h and a.core.by_h[h]
+          if not o or o.mode == "follow" then two = two + 1 end
+        end
+      end
+    end)
+    assert(put, "nothing was put on it")
+    assert(two == 0, two .. " times a part of the load was moved by somebody else")
+    a.w.grab = nil; s:run(6000); s:check()
+    for _, c in pairs(s.copies) do
+      local q = c.w.o[handle(c, "Cart")].p
+      assert(q[1] > 3300, "the cart was not pulled")
+      for i = 1, 5 do
+        local p = c.w.o[handle(c, i < 5 and "Load" .. i or "Late")].p
+        assert(math.abs(p[1] - q[1]) < 100 and p[3] > 60, string.format("copy %d: part %d of the load is not on the cart (%.0f %.0f)", c.id, i, p[1] - q[1], p[3]))
+      end
+    end
+  end
+end)
+
+test("two players fill one cart at the same time: one copy moves the heap, and nothing of it stays frozen for everybody", function()
+  for _, who in ipairs({ { 1, 2 }, { 2, 3 } }) do
+    local s = session({ objects = 4, players = 3, lag = 50, jitter = 40 })
+    s.copies[1].w:make("cart", "Cart", { 3000, 0, 20, 0, 0, 0 })
+    s:run(2000); s:check()
+    local a, b = s.copies[who[1]], s.copies[who[2]]
+    a.w.pl, b.w.pl = { 2850, -60, 0 }, { 2850, 60, 0 }
+    for _, c in pairs(s.copies) do if c ~= a and c ~= b then c.w.pl = { 0, 3000, 0 } end end
+    local n, start, two, frames, worst, since = 0, nil, 0, 0, 0, {}
+    -- what lies in the cart goes on wobbling for some seconds, on whichever copy moves it
+    local function wobble(on)
+      for _, c in pairs(s.copies) do for _, o in pairs(c.w.o) do if o.key:find("^Heap") then o.rock = on and 12 or nil; if on and o.sim and not o.follow then o.awake = true end end end end
+    end
+    s:run(5000, function(now)
+      start = start or now
+      if now - start > n * 500 and n < 8 then
+        n = n + 1
+        a.w:make("bucket", "HeapA" .. n, { 2930 + n * 15, -30, 130, 0, 0, 0 })
+        b.w:make("bucket", "HeapB" .. n, { 2930 + n * 15, 30, 130, 0, 0, 0 })
+      end
+      wobble(true)
+      if now - start > 1500 then
+        frames = frames + 1
+        local k = 0
+        for _, c in pairs(s.copies) do
+          local has = false
+          for _, o in pairs(c.core.by_id) do if o.key:lower():find("^heap") then
+            local id = c.id .. "/" .. o.id
+            since[id] = o.mode == "mine" and (since[id] or now) or nil
+            if since[id] and now - since[id] > 700 then has = true end         -- what has just been put in may take a moment to change hands
+          end end
+          if has then k = k + 1 end
+        end
+        if k > 1 then two = two + 1 end
+      end
+    end)
+    wobble(false)
+    s:run(6000); s:check()
+    assert(frames > 100, "nothing was looked at")
+    for i = 1, 8 do for _, l in ipairs({ "A", "B" }) do
+      local still = 0
+      for _, c in pairs(s.copies) do local o = c.core.by_h[assert(handle(c, "Heap" .. l .. i), "gone: " .. l .. i)]; if o.held_still then still = still + 1 end end
+      if still == #s.copies then worst = worst + 1 end
+    end end
+    print(string.format("      copies %d and %d: two movers in %d of %d steps, frozen everywhere %d of 16", who[1], who[2], two, frames, worst))
+    assert(two < frames * 0.1, string.format("in %d of %d steps two copies moved parts of one heap", two, frames))
+    assert(worst == 0, worst .. " things have no weight on any copy")
+  end
+end)
+
+test("a cart that fastens what lies still in it: nothing in it is without weight, so all of it is fastened on every copy", function()
+  for _, who in ipairs({ { 1, 2 }, { 2, 3 } }) do
+    local s = session({ objects = 4, players = 3, lag = 50, jitter = 40 })
+    for _, c in pairs(s.copies) do c.w.fastens, c.w.pops = true, true end
+    s.copies[1].w:make("cart", "Cart", { 3000, 0, 20, 0, 0, 0 })
+    s:run(2000)
+    local a, b = s.copies[who[1]], s.copies[who[2]]
+    for _, c in pairs(s.copies) do c.w.pl = { 0, 3000, 0 } end            -- nobody stands beside it, so nothing is freed by somebody coming near
+    local n, start, bare = 0, nil, {}
+    s:run(5000, function(now)
+      start = start or now
+      for _, c in pairs(s.copies) do for h, o in pairs(c.w.o) do
+        if o.class == "cart" and not o.follow and not o.sim and c.w:loaded(h) then bare[c.id] = (bare[c.id] or 0) + 1 end
+      end end
+      if now - start > n * 400 and n < 8 then
+        n = n + 1
+        a.w.pl, b.w.pl = { 2850, -60, 0 }, { 2850, 60, 0 }
+        a.w:make("bucket", "HeapA" .. n, { 2930 + n * 15, -30, 130, 0, 0, 0 })
+        b.w:make("bucket", "HeapB" .. n, { 2930 + n * 15, 30, 130, 0, 0, 0 })
+      end
+      if n == 8 then a.w.pl, b.w.pl = { 0, 3000, 0 }, { 0, 3000, 0 } end
+    end)
+    s:run(5000); s:check()
+    local loose = {}
+    for _, c in pairs(s.copies) do for h, o in pairs(c.w.o) do
+      if o.key:lower():find("^heap") and c.w:cart_under(h) and not o.fast then loose[#loose + 1] = c.id .. ":" .. o.key end
+    end end
+    assert(#loose == 0, #loose .. " things lie loose in the cart: " .. table.concat(loose, " "))
+    for id, steps in pairs(bare) do error("copy " .. id .. " took the weight off the loaded cart for " .. steps .. " steps: what is in it can then be picked out of it") end
+  end
+end)
+
 test("take and drop in quick succession, faster than the connection", function()
   local s = session({ objects = 10, players = 3, lag = 100, jitter = 100, loss = 0.1 })
   local n = s:check_items()
@@ -611,6 +805,24 @@ test("what lies around a thing somebody else moves is held still on the other co
   b.w.pl = nil; s:run(1000); s:check()
 end)
 
+test("what is looked at while others move it, or while it is held still, can be taken as soon as that is over", function()
+  for _, who in ipairs({ 1, 2 }) do                                       -- the host looks, a player who joined looks
+    local s = session({ objects = 12, players = 3 })
+    local a, b = s.copies[who == 1 and 2 or 1], s.copies[who]
+    local ha = handle(a, "Key1"); local id = a.core.by_h[ha].id
+    local pa = { table.unpack(a.w.o[ha].p) }
+    b.w.pl = { pa[1] + 150, pa[2], 0 }; a.w.pl = { pa[1] - 120, pa[2], 0 }; a.w.grab = ha
+    s:run(800)
+    b.w.looks = b.core.by_id[id].h; s:run(300)
+    assert(not b.w:sim(b.w.looks) and not b.w.usable, "others have it: nobody else can take it")
+    assert(not b.w.asked, "asked while there is nothing new")
+    a.w.grab = nil; s:run(2000)
+    assert(b.w:sim(b.w.looks)); assert(b.w.usable, "the eye has to leave it and come back before it can be taken")
+    assert(b.w.asked == 1, "asked " .. tostring(b.w.asked) .. " times")
+    s:check()
+  end
+end)
+
 test("what leans on a thing somebody else takes does not fall through it on the other copies", function()
   for _, taker in ipairs({ 1, 2 }) do
     local s = session({ objects = 12, players = 3 })
@@ -732,6 +944,51 @@ test("a very slow push is not undone", function()
   assert(a.w.o[h].p[1] - x > 15, "it was held back: moved only " .. a.w.o[h].p[1] - x)
 end)
 
+test("what starts rocking again and again by itself is silenced, also with a player in the room, and can still be taken", function()
+  for _, who in ipairs({ 1, 2 }) do
+    local s = session({ objects = 12, players = 3 })
+    local a = s.copies[who]
+    local h = handle(a, "Key4"); local q = a.w.o[h].p
+    a.w.pl = { q[1] + 300, q[2] + 300, 0 }
+    a.w.o[h].rock = true
+    local moving, n = 0, 0
+    s:run(40000, function(now)
+      if a.w.o[h] and a.w.o[h].sim and not a.w.o[h].follow then a.w.o[h].awake = true end        -- its neighbours keep it awake
+      local o = a.core.by_h[h]
+      if s.now > 1000000 + 25000 then n = n + 1; if o.mode ~= "rest" then moving = moving + 1 end end
+    end)
+    assert(moving == 0, string.format("copy %d: it still moved %d of %d times", who, moving, n))
+    a.w.o[h].rock = nil
+    s:run(3000)
+    a.w.looks = h; s:run(200)
+    assert(a.w:pick(h), "it cannot be taken any more")
+    a.w.looks = nil; a.w.pl = nil; s:run(2000); s:check()
+  end
+end)
+
+test("the host's game stands still for a moment while it saves: what lies next to something others move keeps being held", function()
+  local s = session({ objects = 3, players = 3, lag = 30, jitter = 10 })
+  local w = s.copies[1].w
+  for i = 1, 8 do w:make("bucket", "Pile" .. i, { 3000 + i * 45, 60, 20, 0, 0, 0 }) end
+  w:make("bucket", "Carried", { 2900, 0, 20, 0, 0, 0 })
+  s:run(3000); s:check()
+  local a, b = s.copies[1], s.copies[2]
+  b.w.pl = { 2780, 0, 0 }; b.w.grab = handle(b, "Carried")
+  local loose, frozen, stop = 0, nil, nil
+  local real = a.core.w
+  a.core.w = setmetatable({ set_sim = function(h, on) if on and frozen and a.w.o[h].key:find("Pile") then loose = loose + 1 end return real.set_sim(h, on) end }, { __index = real })
+  local update = a.core.update
+  function a.core:update(now) if stop and s.now < stop then return end return update(self, now) end
+  s:run(2500, function() b.w.pl[1] = b.w.pl[1] + 1 end)
+  local held = 0
+  for _, o in pairs(a.core.still) do held = held + 1 end
+  assert(held >= 2, "nothing was held still: " .. held)
+  frozen, stop = true, s.now + 700
+  s:run(760)
+  assert(loose == 0, loose .. " things next to it got their weight back")
+  frozen = nil; b.w.grab, b.w.pl = nil, nil; s:run(5000); s:check()
+end)
+
 test("an object that rocks on the spot forever is brought to rest, the same for everyone", function()
   local s = session({ objects = 8, players = 3 })
   local a = s.copies[2]
@@ -743,6 +1000,143 @@ test("an object that rocks on the spot forever is brought to rest, the same for 
   s:run(6000)
   a.w.pl = nil
   s:run(2000)
+  s:check()
+end)
+
+test("something that tumbles in every direction on the same spot forever is brought to rest too", function()
+  for who = 1, 2 do
+    local s = session({ objects = 8, players = 3 })
+    local a = s.copies[who]
+    local h = handle(a, "Key3")
+    a.w.pl = { a.w.o[h].p[1] - 200, a.w.o[h].p[2], 0 }
+    a.w.o[h].tumble, a.w.o[h].rock, a.w.o[h].awake = true, true, true
+    s:run(3000)
+    assert(a.core.by_h[h].mode == "mine", "it never started tumbling")
+    s:run(14000)
+    assert(a.core.by_h[h].mode == "rest", "still tumbling")
+    a.w.pl = nil; a.w.o[h].tumble, a.w.o[h].rock = nil, nil
+    s:run(2000)
+    s:check()
+  end
+end)
+
+test("what tumbles forever comes to rest and stays there while a player just looks at it, and can still be taken", function()
+  for who = 1, 2 do
+    local s = session({ objects = 8, players = 3 })
+    local a = s.copies[who]
+    local h = handle(a, "Key3")
+    a.w.pl = { a.w.o[h].p[1] - 200, a.w.o[h].p[2], 0 }; a.w.looks = h
+    a.w.o[h].tumble, a.w.o[h].rock, a.w.o[h].awake = true, true, true
+    s:run(17000)
+    local moving = 0
+    for _ = 1, 40 do a.w.o[h].awake = true; s:run(1000); if a.core.by_h[h].mode ~= "rest" then moving = moving + 1 end end
+    assert(moving <= 2, "it moved in " .. moving .. " of 40 seconds")
+    assert(a.w:sim(h), "looked at, it has to be free to be taken")
+    a.w.grab = h; s:run(500); assert(a.core.by_h[h].mode == "mine" and a.core.by_h[h].grab, "it cannot be taken")
+    a.w.grab, a.w.looks, a.w.pl = nil, nil, nil; a.w.o[h].tumble, a.w.o[h].rock = nil, nil
+    s:run(4000); s:check()
+  end
+end)
+
+test("a lid that swings to and fro by more than a hand's breadth forever is brought to rest too", function()
+  local s = session({ objects = 8, players = 3 })
+  local a = s.copies[2]
+  local h = handle(a, "Key3")
+  a.w.pl = { a.w.o[h].p[1] - 200, a.w.o[h].p[2], 0 }
+  a.w.o[h].rock, a.w.o[h].awake = 35, true
+  s:run(3000)
+  assert(a.core.by_h[h].mode == "mine", "it never started rocking: " .. a.core.by_h[h].mode .. " " .. tostring(a.w.o[h].awake) .. " " .. a.w.o[h].v[1])
+  s:run(6000)
+  a.w.pl = nil
+  s:run(2000)
+  s:check()
+end)
+
+-- Some things turn into another by themselves: trash that is touched becomes a loose clump, a clump that lands becomes trash.
+-- Every copy's game does that on its own. However many do it, one thing has to stay one thing.
+local turned = 0
+local function turn(c, h, class)
+  local p = { table.unpack(c.w.o[h].p) }
+  turned = turned + 1
+  c.w:make(class, "turned" .. turned, p)
+  c.w:kill(h)
+end
+local function count(c, ...) local n = 0; for _, a in pairs(c.w.o) do for _, k in ipairs({ ... }) do if a.class == k then n = n + 1 end end end return n end
+local function one_of_it(s, what)
+  for i, c in ipairs(s.copies) do local n = count(c, "pile", "clump"); assert(n == 1, what .. ": copy " .. i .. " has " .. n) end
+end
+for _, away in ipairs({ 100, 800, 3000 }) do
+  test("trash that turns into a clump on one copy only stays one piece, player " .. away .. " cm away", function()
+    local s = session({ objects = 5, players = 3 })
+    s.copies[1].w:make("pile", "Trash", { 5000, 5000, 0, 0, 0, 0 })
+    s:run(2000)
+    one_of_it(s, "before")
+    local a = s.copies[2]
+    a.w.pl = { 5000 - away, 5000, 0 }
+    for _ = 1, 60 do                        -- as often as it is put back it is touched again
+      for h, o in pairs(a.w.o) do if o.class == "pile" then turn(a, h, "clump") break end end
+      s:run(100)
+    end
+    a.w.pl = nil
+    s:run(6000)
+    one_of_it(s, "after"); s:check()
+  end)
+end
+test("trash that turns into a clump on every copy at once stays one piece, and back again", function()
+  for who = 1, 3 do
+    local s = session({ objects = 5, players = 4 })
+    s.copies[1].w:make("pile", "Trash", { 5000, 5000, 0, 0, 0, 0 })
+    s:run(2000)
+    for round = 1, 6 do
+      local from, to = "pile", "clump"
+      if round % 2 == 0 then from, to = to, from end
+      for i, c in ipairs(s.copies) do
+        c.w.pl = { 5000 - 90 * i, 5000, 0 }
+        if i >= who then for h, o in pairs(c.w.o) do if o.class == from then turn(c, h, to) break end end end
+      end
+      s:run(2500)
+      one_of_it(s, "first to turn " .. who .. ", round " .. round)
+    end
+    for _, c in ipairs(s.copies) do c.w.pl = nil end
+    s:run(4000); s:check()
+  end
+end)
+
+test("trash that comes loose and settles on the same spot without end is brought to rest, until somebody takes it", function()
+  local s = session({ objects = 5, players = 3 })
+  s.copies[1].w:make("pile", "Trash", { 5000, 5000, 0, 0, 0, 0 })
+  s:run(2000)
+  s.copies[1].w.pl = { 4800, 5000, 0 }
+  s.copies[2].w.pl = { 4700, 5000, 0 }
+  local turns, age = 0, {}
+  local function live(ms)
+    for _ = 1, ms // 50 do
+      for i = 1, 3 do
+        local w = s.copies[i].w
+        for h, o in pairs(w.o) do
+          if o.class == "pile" then turn(s.copies[i], h, "clump"); turns = turns + 1; break end
+          if o.class == "clump" then
+            age[w] = age[w] and age[w][1] == h and { h, age[w][2] + 50 } or { h, 0 }
+            if age[w][2] >= 400 and not o.calm then turn(s.copies[i], h, "pile"); turns = turns + 1 end
+            break
+          end
+        end
+      end
+      s:run(50)
+    end
+  end
+  live(15000)
+  assert(turns > 4, "it never began: " .. turns)
+  local before = turns
+  live(10000)
+  assert(turns == before, "still going: " .. turns - before)
+  one_of_it(s, "at rest")
+  local a = s.copies[2]
+  for h, o in pairs(a.w.o) do if o.class == "clump" then assert(o.calm, "not held"); a.w.grab = h end end
+  s:run(1500)
+  assert(not a.w.o[a.w.grab].calm, "still held back in somebody's hands")
+  a.w.grab = nil
+  s:run(3000); a.w.pl, s.copies[1].w.pl = nil, nil; s:run(3000)
   s:check()
 end)
 
@@ -763,6 +1157,8 @@ test("contents text: quotes, brackets and escapes inside items, damaged text", f
   assert(#items == 2 and items[1].key == "k(1)" and items[1].text == a and items[2].key == "plain9")
   assert(Box.build("obj_11_AB", items) == "(obj_11_AB=(" .. a .. "," .. b .. "))")
   assert(#Box.parse("()") == 0 and #Box.parse("(obj_11_AB=())") == 0)
+  assert(Box.build("obj_11_AB", {}) == "()", "the engine reads an empty list in brackets as one blank item")
+  local left, blanks = Box.parse("(obj_11_AB=(()," .. b .. ",()))"); assert(#left == 1 and left[1].text == b and blanks == 2)
   local full = "(obj_11_AB=(" .. a .. "," .. b .. "))"
   for cut = 1, #full - 1 do assert(Box.parse(full:sub(1, cut)) == nil, "accepted text cut at " .. cut) end
 end)
@@ -808,6 +1204,22 @@ test("a crate's contents travel with it when it is taken and dropped elsewhere",
   a.w:pick(handle(a, "Key5")); s:run(1000); a.w:throw(); a.w.pl = nil; s:run(4000)
   s:check(); s:check_items(n)
   assert(#s.copies[3].w.o[handle(s.copies[3], "Key5")].items == 1)
+end)
+
+test("a crate that somebody empties is empty for everybody, and nobody asks for it over and over", function()
+  for _, stuck in ipairs({ false, true }) do                              -- stuck: a copy that cannot put it right at all
+    local s = session({ objects = 20, players = 3, crates = true })
+    local a, b = s.copies[1], s.copies[3]
+    for _, c in pairs(s.copies) do c.w.pl = { 90000, 0, 0 } end
+    above(a, "Key5"); a.w:put(handle(a, "Key1"), handle(a, "Key5")); s:run(1000)
+    assert(#b.w.o[handle(b, "Key5")].items == 1)
+    if stuck then b.w.set_box = function(w, h) w.o[h].items = { { key = "Loot", class = "bucket" } } end end
+    local asked, tx = 0, b.core.tx
+    b.core.tx = function(c, d, ...) if d:byte(1) == O.BOX_REQ then asked = asked + 1 end return tx(c, d, ...) end
+    a.w:unpack(handle(a, "Key5"), true); s:run(20000)
+    assert(asked <= (stuck and 8 or 0), "asked " .. asked .. " times in 20 seconds")
+    if not stuck then assert(not b.w.o[handle(b, "Key5")].blank, "a blank item is left"); s:check() end
+  end
 end)
 
 test("a crate that changes by itself on one player's copy is put right", function()

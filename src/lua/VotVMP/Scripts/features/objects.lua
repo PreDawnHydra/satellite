@@ -126,9 +126,17 @@ return function(S)
   function W.sim(h) return (VotVMPObj_Phys(h)) == true end
   function W.set_pose(h, p) VotVMPObj_SetPose(h, p[1], p[2], p[3], p[4], p[5], p[6]) end
   function W.set_sim(h, on) VotVMPObj_SetSim(h, on) end
-  function W.follow(h, on) VotVMPObj_Follow(h, on) end
+  function W.size(h)
+    local x, y, z, a, b, c = VotVMPObj_Size(h)
+    return x and { x, y, z, a, b, c } or nil
+  end
+  function W.follow(h, on, ours) VotVMPObj_Follow(h, on, ours or false) end
+  function W.settles(h) return VotVMPObj_Settles(h) end
+  function W.bears(h) return VotVMPObj_Bears(h) end
   function W.sleep(h) VotVMPObj_Sleep(h) end
   function W.wake(h) VotVMPObj_Wake(h) end
+  function W.turns(class) return G.tables.turns_when_hit[class:match("[^./]+$")] end
+  function W.calm(h, on) VotVMPObj_Hits(h, not on) end
   function W.set_vel(h, v, w) VotVMPObj_SetVel(h, v[1], v[2], v[3], w[1], w[2], w[3]) end
   function W.box(h)
     local k = known[h]
@@ -221,8 +229,11 @@ return function(S)
     local p = G.local_player()
     local a = p and p.lookAtActor
     local h = U.valid(a) and VotVMPObj_FromAddress(a:GetAddress()) or 0
-    return h ~= 0 and h or nil
+    if h == 0 then return nil end
+    return h, p.isLookingAt
   end
+  -- The game compares what is in view with what it noted last, this number among it (always 0 or 1), and asks anew when they differ.
+  function W.look_again() local p = G.local_player(); if p then p.lookAtState = 2 end end
   function W.held()
     local p, t = G.local_player(), {}
     -- what is dragged along, and the vehicle under the player

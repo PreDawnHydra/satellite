@@ -26,7 +26,7 @@ local C = {
   SETTLE_MS = 600,       -- after a state was applied it is left alone this long, then looked at again
   ASK_MS = 3000,         -- at most this often the host is asked about the same fixture
   BUSY_N = 8, BUSY_MS = 10000,      -- one that changes this often by itself (a flickering lamp) is not reported
-  MAX_TEXT = 65536,
+  MAX_TEXT = 4 * 1024 * 1024,   -- a drive with a signal on it carries the signal's picture, 80 KB and more as text
   WATCH_MS = 10000, LOOK_EVERY = 4,     -- how long something is watched after being looked at
   SUMS_PER_FRAME = 100,  -- checksums sent to somebody who joins, per frame
 }
@@ -149,6 +149,12 @@ local function check(self, f, now)
   else f.seen = before end            -- asked a moment ago: look at it again next time
 end
 
+-- Something is happening to this one on this copy: look at it now, whether anybody looks at it or not.
+function Core:look(name, now)
+  local f = self.by_name[name]
+  if f then check(self, f, now) end
+end
+
 function Core:update(now)
   self.player = self.w.player()
   -- the list of what is near is made a slice per frame: all at once takes too long in a big world
@@ -217,7 +223,7 @@ host_on[4] = function(self, from, d, now)
   if f and #text <= C.MAX_TEXT then
     apply(self, f, text, now)
     all(self, msg_set(self, f), from)
-  end
+  elseif f then self.log("the state of %s is too long (%d)", name, #text) end
   self.tx(from, pack("<BI4s2", self.base + 5, no, name))
 end
 client_on[1] = function(self, d)

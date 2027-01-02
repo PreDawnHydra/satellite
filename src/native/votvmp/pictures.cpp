@@ -9,7 +9,7 @@ namespace
     struct Picture { Bytes bytes; };
     TArray<Picture>* pictures(UObject* o, const std::wstring& name)
     {
-        auto* p = o ? CastField<FArrayProperty>(o->GetPropertyByNameInChain(name.c_str())) : nullptr;
+        auto* p = CastField<FArrayProperty>(property(o, name));
         if (!p || p->GetInner()->GetSize() != sizeof(Picture)) return nullptr;
         return reinterpret_cast<TArray<Picture>*>(p->ContainerPtrToValuePtr<void>(o));
     }
@@ -106,7 +106,7 @@ namespace votvmp
         lua.register_function("VotVMPPic_Texture", [](const Lua& l) -> int {
             UObject* o = address_arg(l); auto* a = pictures(o, to_wide(l.get_string())); auto i = l.get_integer();
             UObject* holder = address_arg(l);
-            auto* p = holder ? CastField<FArrayProperty>(holder->GetPropertyByNameInChain(to_wide(l.get_string()).c_str())) : nullptr;
+            auto* p = CastField<FArrayProperty>(property(holder, to_wide(l.get_string())));
             auto* shown = p ? reinterpret_cast<TArray<UObject*>*>(p->ContainerPtrToValuePtr<void>(holder)) : nullptr;
             bool ok = a && shown && i >= 0 && i < a->Num();
             if (ok)

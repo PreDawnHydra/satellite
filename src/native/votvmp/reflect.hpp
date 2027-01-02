@@ -73,8 +73,55 @@ namespace
         return out;
     }
 
+    // Upper and lower case do not count: the engine shows a name the way it was first written anywhere.
+    [[maybe_unused]] bool same_name(const std::wstring& a, const std::wstring& b)
+    {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (a[i] != b[i] && ((a[i] | 32) != (b[i] | 32) || (a[i] | 32) < L'a' || (a[i] | 32) > L'z')) return false;
+        return true;
+    }
+    // A variable of an object by its exact name. The mod loader's own search takes "things_0" for "things" (the number at the
+    // end of a name is kept apart from it), and hands out whichever of them comes first.
+    [[maybe_unused]] FProperty* property(UObject* o, const std::wstring& name)
+    {
+        FProperty* p = o ? o->GetPropertyByNameInChain(name.c_str()) : nullptr;
+        if (!p || same_name(p->GetName(), name)) return p;
+        for (FProperty* q : TFieldRange<FProperty>(static_cast<UStruct*>(o->GetClassPrivate()), EFieldIterationFlags::IncludeSuper))
+            if (same_name(q->GetName(), name)) return q;
+        return nullptr;
+    }
+
     // ---- calling reflected functions --------------------------------------------------------------------------
     // Parameter block of a UFunction call: every parameter properly constructed, and destroyed afterwards.
+    // One new value of a property, as the engine makes it. Not all zero: a field of the game's own records can have another default.
+    struct Fresh
+    {
+        explicit Fresh(FProperty* p) : prop(p), block(static_cast<size_t>(p->GetSize()) + 16, 0) { p->InitializeValue(block.data()); }
+        ~Fresh() { prop->DestroyValue(block.data()); }
+        Fresh(const Fresh&) = delete;
+        void* at() { return block.data(); }
+        FProperty* prop;
+        std::vector<uint8_t> block;
+    };
+    // A value as the engine's text and back. The engine leaves out what is zero, and fills in the default for what is missing:
+    // a mail once read came back unread. So what is left out here is what a new value has anyway, and reading starts from a new one.
+    inline std::wstring to_text(FProperty* p, void* at)
+    {
+        Fresh fresh(p);
+        FString s;
+        p->ExportTextItem(s, at, fresh.at(), nullptr, 0, nullptr);
+        return *s ? *s : L"";
+    }
+    // leaves the old value when the text is no good
+    inline bool from_text(FProperty* p, void* at, const std::wstring& text)
+    {
+        Fresh fresh(p);
+        if (!text.empty() && text != L"()" && !p->ImportText(text.c_str(), fresh.at(), 0, nullptr, nullptr)) return false;
+        p->CopyCompleteValue(at, fresh.at());
+        return true;
+    }
+
     class Call
     {
       public:
@@ -351,10 +398,8 @@ namespace
         Call c(actor, is_dirt(actor) ? L"getPrimitiveData" : L"getData");
         if (!c || !c.param(0)) return false;
         c.run();
-        FString s;
         FProperty* p = c.param(0);
-        p->ExportTextItem(s, p->ContainerPtrToValuePtr<void>(c.data()), nullptr, nullptr, 0, nullptr);
-        out = *s ? *s : L"";
+        out = to_text(p, p->ContainerPtrToValuePtr<void>(c.data()));
         restamp(out, [](double) { return 0.0; });
         return true;
     }
@@ -364,7 +409,7 @@ namespace
         Call c(actor, is_dirt(actor) ? L"loadPrimitiveData" : L"loadData");
         if (!c || !c.param(0)) return false;
         FProperty* p = c.param(0);
-        if (!p->ImportText(text.c_str(), p->ContainerPtrToValuePtr<void>(c.data()), 0, nullptr, nullptr)) return false;
+        if (!from_text(p, p->ContainerPtrToValuePtr<void>(c.data()), text)) return false;
         c.run();
         return true;
     }

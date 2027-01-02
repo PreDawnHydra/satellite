@@ -82,13 +82,13 @@ O.read_spawn = guard(function(d)
   return e
 end)
 -- tmp = the sender's number for the new object until it has an id. prev = tmp of an earlier request for the same
--- item that the player picked up again before it was answered (0 = none).
+-- item that the player picked up again before it was answered (0 = none). was = id of the thing it was made from (0 = none).
 function O.spawn_req(e)
-  return pack("<BI4I4B", O.SPAWN_REQ, e.tmp, e.prev or 0, e.sim and 1 or 0) .. pose_bytes(e.pose) .. pack("<s2s4s4", e.class, e.data, e.contents or "")
+  return pack("<BI4I4I4B", O.SPAWN_REQ, e.tmp, e.prev or 0, e.was or 0, e.sim and 1 or 0) .. pose_bytes(e.pose) .. pack("<s2s4s4", e.class, e.data, e.contents or "")
 end
 O.read_spawn_req = guard(function(d)
   local e, sim, pos = {}, nil, nil
-  e.tmp, e.prev, sim, pos = unpack("<I4I4B", d, 2)
+  e.tmp, e.prev, e.was, sim, pos = unpack("<I4I4I4B", d, 2)
   e.sim = sim == 1
   e.pose, pos = read_pose(d, pos)
   e.class, e.data, e.contents = unpack("<s2s4s4", d, pos)
@@ -109,8 +109,9 @@ function O.remove_ack(id, ok, text) return pack("<BI4Bs4", O.REMOVE_ACK, id, ok 
 O.read_id = guard(function(d) return (unpack("<I4", d, 2)) end)
 O.read_remove_ack = guard(function(d) local id, ok, text = unpack("<I4Bs4", d, 2); return { id = id, ok = ok == 1, text = text } end)
 
-function O.claim(id, epoch, grab, t) return pack("<BI4I2Bi8", O.CLAIM, id, epoch, grab and 1 or 0, t) end
-O.read_claim = guard(function(d) local id, epoch, g, t = unpack("<I4I2Bi8", d, 2); return { id = id, epoch = epoch, grab = g == 1, t = t } end)
+-- load = it lies on something the sender moves
+function O.claim(id, epoch, grab, t, load) return pack("<BI4I2Bi8", O.CLAIM, id, epoch, (grab and 1 or 0) + (load and 2 or 0), t) end
+O.read_claim = guard(function(d) local id, epoch, g, t = unpack("<I4I2Bi8", d, 2); return { id = id, epoch = epoch, grab = g & 1 == 1, load = g & 2 == 2, t = t } end)
 -- answer = this is the no to a claim of the receiver, not just news
 function O.owner(id, epoch, owner, grab, answer) return pack("<BI4I2BB", O.OWNER, id, epoch, owner, (grab and 1 or 0) + (answer and 2 or 0)) end
 O.read_owner = guard(function(d) local id, epoch, owner, g = unpack("<I4I2BB", d, 2); return { id = id, epoch = epoch, owner = owner, grab = g & 1 == 1, answer = g & 2 == 2 } end)

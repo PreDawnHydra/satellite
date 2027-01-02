@@ -397,3 +397,50 @@ their PC (2026-12-27, it took a hard stop): these copies run with the soft point
 - `FindAllOf` takes 30 ms in the big world: never on a timer. The game keeps lists of its own (`allTVs`), and `on_add` tells of new things.
 - To strike as the game does: `mainPlayer:ExecuteUbergraph_mainPlayer(387)`. Calling `attack` from Lua counts twice.
 - Not shared by choice: the files of a player's own videos, songs and pictures. Everybody needs them in their own folder.
+
+## Findings of the first long session (0.10.4)
+- **Every copy's game turns things into other things.** A pile of trash that is touched becomes a loose clump, a clump that lands becomes a pile.
+  Each copy does that by itself, so a new thing has to say what it was made from (`was` in `object_core.lua`), or there is one from every copy.
+  Before, a single pile became 135 pieces beside a cart. `trashfile` style logs of `on_add` and `on_drop` on the host show it best.
+- **Restless things.** Three kinds are brought to rest: rocking (`ROCK_*`), tumbling on the spot (`TUMBLE_MS`), turning to and fro between two
+  kinds (`TURNS`, by no longer telling the game about hits). All of them make noise without end otherwise.
+- **Names of properties.** The mod loader looks names up without the trailing number: `savedSignals_0` gave `savedSignals`. Use `property()`
+  in `reflect.hpp`. Values longer than `MAX_TEXT` are not sent, and the log says so.
+- **Doors** of cabinets and fridges are physics things of their own, held by a hinge.
+- **Carts, crates and shelves fasten what lies still in them.** This is the game's own doing (`prop_openContainer`, the parent of the trash
+  cart): every step, what sleeps in its box, has weight and is attached to nothing is marked `frozen`, welded to it and put on its list
+  `itemsInside`. When one of them is woken, or the cart tips over, `propAwoken` frees all of them. In the plain game a fastened thing can't be
+  taken by hand either: looking at it selects the cart. Tipping the cart over is the way to get things out.
+  - A welded thing has no body of its own: putting it to sleep or stopping it stops the cart, and `SetSimulatePhysics(true)` tears it off
+    without the game noticing. It then stays marked, is fastened and listed again and again (109 entries for 20 things, a third of the frame
+    rate), and falls through the floor of the cart. So `objects.cpp` leaves fastened things alone (`holder_of`) and frees them only through
+    `propAwoken` (`let_loose`).
+  - Without weight a thing is not fastened. So the mod never holds still what the game would fasten (`freeze` in `object_core.lua`, `settles`).
+    Nor does it hold still a loaded cart (`bears`): then its things can be picked out one by one, which the plain game never allows, and its
+    list goes wrong. Who still gets hold of one frees them all (`lister_of`, in `VotVMPObj_Wake`).
+  - Two players filling one cart: each copy held still what lay beside the other's things, for ever. One copy takes the whole heap (`take_heap`).
+- **Testing the cart.** Object numbers change with every session, so look the cart up by its place. The player has to stand 45 cm clear of it:
+  placed inside its wall, the cart is thrown about. Towards +x from about x -2700 a step in the floor stops it. Throw things for real (`SetVel`):
+  a thing that is let go and then moved by a script is taken over where it was let go. Things under the cart jam it, also in the plain game.
+- **Dust that stays.** Every push of a cart leaves about 120 `eff_scrapeDust` effects that never end, also in the plain game; about 2800 of them
+  halve the frame rate. The game has a setting for it (`scrapeDustEffect`). Remove them before measuring the frame rate.
+- **Measuring a dark room.** Hiding the lamps' light is not enough: the lamps themselves go on glowing, and the first measurements were wrong because
+  of that. Run the trigger of every switch and check each lamp. Corridor at noon, average of the picture, lamps really off: clear weather with the
+  option for sunlight on 24, off 54; thick fog with the option on 74. The haze alone does that: the game draws it indoors too, in single player as well
+  (`ExponentialHeightFog:SetStartDistance(3000)` brings it to 22). Made no difference: the other graphics options, lamps of other rooms, switches used
+  by either player, a night slept together, snow, waiting in the dark, version 0.10.3. The game dims daylight by itself only on the lower floors.
+  A sleeper with little food is woken by the game: feed test players before they sleep.
+- **Light.** How bright it is indoors by day hangs on the option for sunlight: without it the sky shines three times as strong, also through walls.
+  `features/weather.lua` writes all numbers that count into the log every three minutes ("light: ...").
+  Lamps off, option on, clear weather, noon: 24 in single player and in a session. Decided by PreDawnHydra: lighting stays as the base game has it. The mod
+  changes neither the option nor the fog, so two players with different options see the same hall at different brightness.
+  Walking in and out of the lower floors dims the light along a curve: after a teleport in a test that can be off until the next door.
+- **What can be taken hold of.** The game asks a thing once, when the eye falls on it, and keeps the answer until the eye leaves it. A thing without
+  weight (moved by others, held still) says no. `ask again` in `object_core.lua` (`ASK_MS`) has the game ask anew when it can be taken again.
+- **Empty lists.** The engine reads `field=()` as a list with one blank item. `contents.lua` writes an empty container as `()` and leaves blanks out.
+  Before, every container somebody emptied had a blank item on the other copies, which asked the host for its contents with every answer, 80 times a
+  second. `callers(ms)` style counting of what a copy sends, by line, shows such loops at once.
+- **Comparing everything.** Writing `W.data(h)` of all objects to a file on both copies and comparing those finds what positions alone do not show.
+  A comparison of two empty lists is no success: `compare.sh` says NO ANSWER (slow copies need `WAIT=8`).
+- **Dead players in tests.** Who is dead is kept per save name (`worlds/<save>/life.txt`), also when the save is replaced by a fresh copy.
+- **Using things in tests.** Event 41 is the press and 42 the release of the use key. A tap of both takes hold of a thing, the next one lets go.

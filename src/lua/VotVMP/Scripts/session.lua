@@ -39,7 +39,7 @@ local S = {
   keepers = {},          -- level -> {map, id, turn}: whose copy of that level counts
 }
 
-S.MOD_VERSION = "0.10.3"
+S.MOD_VERSION = "0.10.4"
 local CONNECT_TIMEOUT_MS = 15000
 local UNREACHABLE = "Could not connect to the host. Check the IP address, port, firewall and port forwarding."
 local last_map, seen_map, from_menu = nil, nil, false

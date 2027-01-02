@@ -44,10 +44,30 @@ return function(S)
     if not text then return nil end
     for e in text:gmatch("([^" .. US .. "]*)" .. US) do
       local k = field_of(e)
-      if not desk[k] then desk[k] = Drift.new(e, now, Drift.split_any) end
-      t[#t + 1] = Drift.look(desk[k], e, now)
+      local lane = false                         -- how far what runs has come: features/desk.lua tells, one of both is enough
+      for _, pat in ipairs(S.desk and T.desk_running or {}) do lane = lane or k:find(pat) ~= nil end
+      if not lane then
+        if not desk[k] then desk[k] = Drift.new(e, now, Drift.split_any) end
+        t[#t + 1] = Drift.look(desk[k], e, now)
+      end
     end
     return t
+  end
+  -- "(a=1,b=(x=2,y=3))" -> the same as entries, each followed by US
+  local function parts(text)
+    local t, depth, from, quoted = {}, 0, 2, false
+    for i = 2, #text - 1 do
+      local c = text:sub(i, i)
+      if c == '"' and text:sub(i - 1, i - 1) ~= "\\" then quoted = not quoted
+      elseif not quoted then
+        if c == "(" then depth = depth + 1 elseif c == ")" then depth = depth - 1
+        elseif c == "," and depth == 0 then t[#t + 1] = text:sub(from, i - 1); from = i + 1 end
+      end
+    end
+    t[#t + 1] = text:sub(from, #text - 1)
+    -- names and texts are in quotes inside a record, but not when they are set one by one
+    for i, e in ipairs(t) do t[i] = e:gsub('^([%w_ ]+=)"(.*)"$', "%1%2") end
+    return table.concat(t, US) .. US
   end
   local function set_desk(o, entries)
     local text = VotVMPValue_Ask(o, T.desk_get)
@@ -62,12 +82,32 @@ return function(S)
     if any then
       local all = {}
       for e in text:gmatch("([^" .. US .. "]*)" .. US) do all[#all + 1] = new[field_of(e)] or e end      -- what runs goes on from where it is
+      -- The game takes over such a record as if it loaded a save: it would go on processing what has just been finished,
+      -- and download a signal the dishes are still turning to. Both are kept from it and set afterwards.
+      local later, progress = {}, nil
+      for i = #all, 1, -1 do
+        local k, v = all[i]:match("^([%w_ ]+)=(.*)$")
+        if k and k:find("^comp_progress") then progress = tonumber(v); table.remove(all, i)
+        elseif k and k:find("^coord_signalData") then later.signal = v; later.at = i
+        elseif k and k:find("^DL_SignalDownloadDLData") then later.idle = not v:find(T.signal_fields.object .. '="?[%w_]') or v:find(T.signal_fields.object .. '="?None') ~= nil end
+      end
+      if later.idle and later.signal then table.remove(all, all[later.at] and field_of(all[later.at]):find("^coord_signalData") and later.at or later.at - 1) end
       all = table.concat(all, US)
       VotVMPValue_Tell(o, T.desk_set, all, #all)
+      local d = G.gamemode().analogPanels
+      if progress then d.comp_progress = progress end
+      if later.idle and later.signal then 
+        local record = parts(later.signal)
+        VotVMPValue_Set(o, "coord_signalData", record, #record)
+        d:downloadTexts()
+      end
       for k in pairs(new) do desk[k] = nil end
     end
     return W.desk(o)
   end
+
+  -- features/desk.lua has set these numbers itself: not somebody's doing
+  function M.desk_set(fields) for k in pairs(desk) do for _, f in ipairs(fields) do if k:find(f, 1, true) == 1 then desk[k] = nil end end end end
 
   function W.set(name, entries)
     if where[name] == "desk" then return set_desk(holder(name), entries) end

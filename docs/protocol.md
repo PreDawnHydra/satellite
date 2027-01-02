@@ -258,3 +258,19 @@ who was hit; the host checks that both live, are in the same level and near each
 ## Power cords and discs (since 0.10.3)
 
 In the state of loose objects (55 to 60) `plug=<kind>:<who>:<which>` after the `|` says where a cord is plugged in, `plug=-` that it hangs loose.
+
+## The signal desk (messages 111 and 112; since 0.10.4)
+What goes on at the desk is split into lanes (view, scan, dishes, download, processing, playing, log), see `desk_core.lua`. Whoever did something
+to a lane last leads it: their copy runs it, the others show what it says. Lanes nobody touched are led by the keeper of the level.
+- `LANE` (111) says how a lane stands, `ASK` (112) asks for all of them. What is set on the desk, the saved signals and the drives go
+  through the shared values (messages 96 to 98) and the objects as before; fields in `desk_running` are left to the lanes.
+
+## Changes in 0.10.4
+- `SPAWN_REQ` carries `was`, the id of the thing the new one was made from, next to `prev` (the same for one the host has not answered yet). The
+  host refuses it when that thing is still there or was already turned into something by somebody else.
+- `CLAIM` has a second flag, `load`: the thing lies on something the sender moves. Such a claim takes over what was only bumped.
+  `OWNER` says with its second flag that it is the no to a claim of the receiver.
+- `CUE` (71) kinds 4 and 5: a sound from a player using something, at its place. 5 = heard so late that the receiver may have made it itself.
+- Records as text (values, contents, parameters of events) are written and read against a fresh record of the same kind, so that 0 and
+  "no" are part of the text. Before, they were left out, and the reader filled in what a fresh record starts with (a read mail came back unread).
+- The cap over the signal desk's delete button is one of the level things that are never saved (messages 86 to 91).

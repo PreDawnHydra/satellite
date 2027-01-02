@@ -110,6 +110,16 @@ return function(S)
     if keeper and VotVMPWatch_Set then VotVMPWatch_Set(T.lightning_class:match("[^%.]+$") .. (keeper.id == S.my_id and "," .. T.fog_class or "")) end
   end
 
+  -- How bright it is and why, in the log every few minutes: rooms were once seen too bright by day, and nobody knows from what.
+  local function note_light()
+    local gm = G.gamemode()
+    local c = U.valid(gm) and gm.daynightCycle
+    if not c or not U.valid(c) or not U.valid(c.SkyLight_A) then return end
+    local sun, moon = c.light_sun, c.light_moon
+    U.log("light: time %.0f sunlight %s sky %.2f sun %.2f%s moon %.2f%s fog %.3f thick %.2f room %.2f/%.2f", c.Day, tostring(c.enableSunlight), c.SkyLight_A.Intensity,
+      sun.Intensity, sun.bHiddenInGame and " hidden" or "", moon.Intensity, moon.bHiddenInGame and " hidden" or "", c.ExponentialHeightFog.FogDensity, c.thickFog, c.LC_int_amb, c.LC_int_amb_a)
+  end
+
   S.add_feature({
     name = "weather",
     messages = {
@@ -133,6 +143,7 @@ return function(S)
     on_leaving = function() kept = nil; leave() end,
     on_reset = function() kept = nil; leave() end,
     on_update = function(now, map)
+      if now - (M.noted or 0) > 180000 then M.noted = now; U.try("light", note_light) end
       if S.keeper(map) ~= kept then begin(S.keeper(map)) end
       if not kept then return end
       if kept.id ~= S.my_id then

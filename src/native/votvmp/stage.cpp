@@ -61,7 +61,7 @@ namespace
     unsigned long g_thread = 0;
     UObject* g_dying = nullptr;
     bool g_keep_playing = false;
-    FName g_name_end, g_name_load;
+    FName g_name_end, g_name_load, g_name_drop;
     UObject *g_load_level = nullptr, *g_lib_end = nullptr;
     uint64_t g_calls = 0;                                  // script calls since the mod last looked
     struct Running { UObject* object; UObject* fn; };
@@ -303,9 +303,7 @@ namespace
             case Kind::Plain: put(base, std::string(static_cast<const char*>(at), static_cast<size_t>(f.size))); break;
             case Kind::Text:
             {
-                FString s;
-                f.p->ExportTextItem(s, at, nullptr, nullptr, 0, nullptr);
-                std::wstring w = *s ? *s : L"";
+                std::wstring w = to_text(f.p, at);
                 if (w.size() < 8000 && w.find(L"Transient") == std::wstring::npos && w.find(L"PersistentLevel") == std::wstring::npos) put(base, to_utf8(w));
                 break;
             }
@@ -346,7 +344,7 @@ namespace
             {
             case Kind::Bool: if (len == 1) static_cast<FBoolProperty*>(f.p)->SetPropertyValue(at, v[0] != 0); break;
             case Kind::Plain: if (len == f.size) std::memcpy(at, v.data(), len); break;
-            case Kind::Text: if (!v.empty() && v != "()") f.p->ImportText(to_wide(v).c_str(), at, 0, nullptr, nullptr); break;
+            case Kind::Text: from_text(f.p, at, to_wide(v)); break;
             case Kind::Name: *static_cast<FName*>(at) = FName(to_wide(v).c_str(), FNAME_Add); break;
             case Kind::Object:
             {
@@ -432,9 +430,7 @@ namespace
             }
             else
             {
-                FString s;
-                p->ExportTextItem(s, at, nullptr, nullptr, 0, nullptr);
-                v = *s ? to_utf8(*s) : "";
+                v = to_utf8(to_text(p, at));
             }
             if (v.size() > 600 || v.find_first_of("\n\x1f") != std::string::npos) continue;
             if (!v.empty()) out += to_utf8(p->GetName()) + "=" + v + "\x1e";
@@ -503,11 +499,115 @@ namespace
         auto far = asset(c.get<UObject*>(L"AttenuationSettings"));
         news({"cue", cue.kind, path, num(at.x), num(at.y), num(at.z), num(rot.x), num(rot.y), num(rot.z), num(volume), num(pitch), far});
     }
+    // Sounds of things in the world: switches, doors, buttons. What the player of this copy sets off is told to the others. Many
+    // of these sound there anyway, because their game does the same when it takes the new state over: each is heard once,
+    // whichever of the two comes first.
+    using Clock = std::chrono::steady_clock;
+    struct Heard { std::string stem; Vec at; Clock::time_point when; char from; };      // from: o this player, s a script here, r another copy
+    std::vector<Heard> g_heard;
+    struct Sounding { Clock::time_point since, until; Vec player; };
+    std::unordered_map<UObject*, Sounding> g_sounding;       // things this player has just used: what they do a moment later counts too
+    std::unordered_map<UObject*, std::unordered_map<std::string, Clock::time_point>> g_habits;    // what a thing sounds like when nobody touches it
+    std::vector<FName> g_uses;                               // functions of a thing through which a player uses it
+    bool g_world_sounds = false;
+    constexpr auto ONE_SOUND = std::chrono::milliseconds(1500);
+    std::string stem_of(const std::string& path)             // one of several takes of the same sound may be picked at random
+    {
+        std::string s = path.substr(path.rfind('.') == std::string::npos ? 0 : path.rfind('.') + 1);
+        while (!s.empty() && ((s.back() >= '0' && s.back() <= '9') || s.back() == '_')) s.pop_back();
+        return s;
+    }
+    void hear(const std::string& stem, const Vec& at, char from)
+    {
+        const auto now = Clock::now();
+        std::erase_if(g_heard, [&](const Heard& h) { return now - h.when > ONE_SOUND; });
+        if (g_heard.size() > 128) g_heard.erase(g_heard.begin());
+        g_heard.push_back({stem, at, now, from});
+    }
+    // Takes the one that was heard with it: two real clicks in a row stay two.
+    bool heard(const std::string& stem, const Vec& at, const char* from)
+    {
+        const auto now = Clock::now();
+        for (auto it = g_heard.begin(); it != g_heard.end(); ++it)
+        {
+            const float x = it->at.x - at.x, y = it->at.y - at.y, z = it->at.z - at.z;
+            if (std::strchr(from, it->from) && now - it->when <= ONE_SOUND && it->stem == stem && x * x + y * y + z * z < 200 * 200) { g_heard.erase(it); return true; }
+        }
+        return false;
+    }
+    bool is_looping(UObject* sound)
+    {
+        auto* d = sound ? sound->GetValuePtrByPropertyNameInChain<float>(L"Duration") : nullptr;
+        return !d || *d > 30;
+    }
+    Vec place_of(UObject* actor)
+    {
+        Vec v{};
+        if (Call c(actor, L"K2_GetActorLocation"); c) { c.run(); v = c.get<Vec>(L"ReturnValue"); }
+        return v;
+    }
+    UObject* player_running()
+    {
+        for (auto& r : g_running) if (class_of(r.object)->GetName() == L"mainPlayer_C") return r.object;
+        return nullptr;
+    }
+    void keeps_busy(UObject* thing, UObject* player, std::chrono::milliseconds ms)
+    {
+        const auto now = Clock::now();
+        if (g_sounding.size() > 128) std::erase_if(g_sounding, [&](const auto& e) { return now > e.second.until; });
+        auto& e = g_sounding[thing];
+        if (now > e.until) e.since = now;
+        e.player = place_of(player);
+        e.until = std::max(e.until, now + ms);
+    }
+    bool is_use(UFunction* fn) { for (auto& n : g_uses) if (fn->GetNamePrivate() == n) return true; return false; }
+    // A thing in the world makes a sound. -> false: another copy's has just been played here instead
+    bool world_sound(UObject* by, UObject* sound, Vec at, float volume, float pitch, UObject* falloff)
+    {
+        const auto path = asset(sound);
+        if (path.size() < 2 || volume <= 0 || is_looping(sound)) return true;                  // what goes on and on belongs to the state of the thing
+        const auto stem = stem_of(path);
+        const auto now = Clock::now();
+        UObject* player = player_running();
+        auto it = g_sounding.find(by);
+        bool late = !player && it != g_sounding.end() && now < it->second.until;
+        if (late)                                            // a machine that beeps all the time does not do so because it was used
+        {
+            auto h = g_habits.find(by);
+            if (h != g_habits.end()) if (auto k = h->second.find(stem); k != h->second.end() && it->second.since - k->second < std::chrono::seconds(6)) late = false;
+        }
+        if (!player && !late)
+        {
+            if (g_habits.size() > 256) g_habits.clear();
+            g_habits[by][stem] = now;
+            if (heard(stem, at, "r")) return false;
+            hear(stem, at, 's');
+            return true;
+        }
+        if (late && heard(stem, at, "r")) return false;
+        if (player) { keeps_busy(by, player, std::chrono::seconds(3)); it = g_sounding.find(by); }
+        if (std::count_if(g_heard.begin(), g_heard.end(), [&](const Heard& h) { return h.from == 'o' && h.stem == stem && now - h.when < ONE_SOUND; }) > 9) return true;
+        hear(stem, at, 'o');
+        // a switch sits in its wall, which would muffle it for everybody: a hand's breadth towards the player who used it
+        const Vec to{it->second.player.x - at.x, it->second.player.y - at.y, it->second.player.z - at.z};
+        const float far = std::sqrt(to.x * to.x + to.y * to.y + to.z * to.z);
+        if (far > 1000 && !late) return true;                         // a sound of the player's own screen, made by something that is nowhere
+        if (far > 25) { at.x += to.x / far * 20; at.y += to.y / far * 20; at.z += to.z / far * 20; }
+        if (!falloff) if (auto** own = sound->GetValuePtrByPropertyNameInChain<UObject*>(L"AttenuationSettings")) falloff = *own;
+        auto num = [](float f) { return std::to_string(f); };
+        news({"sound", late ? "1" : "0", path, num(at.x), num(at.y), num(at.z), num(volume), num(pitch), asset(falloff)});
+        return true;
+    }
+    bool in_the_world(UObject* by)
+    {
+        return g_world_sounds && by && !g_by_actor.count(by) && !g_echoes.count(by) && class_of(by)->GetName() != L"mainPlayer_C";
+    }
     template <size_t I> void stand_in(UObject* context, FFrame& stack, void* const result)
     {
         Cue& cue = g_cues[I];
         UObject* by = g_on && stack.Code() && GetCurrentThreadId() == g_thread ? acting() : nullptr;
-        if (!by || !g_by_actor.count(by) || g_husks.count(by)) return cue.original(context, stack, result);
+        const bool world = I < 5 && in_the_world(by);
+        if (!world && (!by || !g_by_actor.count(by) || g_husks.count(by))) return cue.original(context, stack, result);
         // read the parameters off the script, then make the call in the ordinary way
         Call c(context, cue.fn);
         FProperty* ret = nullptr;
@@ -521,7 +621,18 @@ namespace
             else if (p->GetSize() <= 128) std::memcpy(at, value, static_cast<size_t>(p->GetSize()));
         }
         ++stack.Code();                                 // the end-of-parameters mark
-        note_cue(cue, c);
+        if (world)
+        {
+            auto number = [&](const wchar_t* name) { return c.prop(name) ? c.get<float>(name) : 1.0f; };
+            Vec at = c.prop(L"Location") ? c.get<Vec>(L"Location") : Vec{};
+            UObject* to = c.prop(L"AttachToComponent") ? c.get<UObject*>(L"AttachToComponent") : nullptr;
+            if (to) { if (Call l(to, L"K2_GetComponentLocation"); l) { l.run(); at = l.get<Vec>(L"ReturnValue"); } }
+            else if (cue.kind[0] == '2') at = place_of(by);
+            UObject* falloff = c.prop(L"AttenuationSettings") ? c.get<UObject*>(L"AttenuationSettings") : nullptr;
+            if (!world_sound(by, c.get<UObject*>(cue.what), at, number(L"VolumeMultiplier"), number(L"PitchMultiplier"), falloff) && c.prop(L"VolumeMultiplier"))
+                *c.prop(L"VolumeMultiplier")->ContainerPtrToValuePtr<float>(c.data()) = 0;
+        }
+        else note_cue(cue, c);
         c.run();                                        // arrives here once more, without script, and goes straight on
         if (ret && result) std::memcpy(result, ret->ContainerPtrToValuePtr<void>(c.data()), static_cast<size_t>(ret->GetSize()));
     }
@@ -572,7 +683,23 @@ namespace
             else if (p->GetSize() <= 128) std::memcpy(at, value, static_cast<size_t>(p->GetSize()));
         }
         ++stack.Code();                                      // the end-of-parameters mark
-        note_part(I, context, c);
+        UObject* owner = context->GetOuterPrivate();
+        if (in_the_world(owner) && !(acting() && g_by_actor.count(acting())))
+        {
+            FProperty* flag = s.flag && I == 2 ? c.prop(s.flag) : nullptr;
+            const bool begins = I == 0 || I == 3 || I == 5 || (flag && static_cast<FBoolProperty*>(flag)->GetPropertyValue(flag->ContainerPtrToValuePtr<void>(c.data())));
+            auto** sound = begins ? context->GetValuePtrByPropertyNameInChain<UObject*>(L"Sound") : nullptr;
+            if (sound && *sound)
+            {
+                Vec at{};
+                if (Call l(context, L"K2_GetComponentLocation"); l) { l.run(); at = l.get<Vec>(L"ReturnValue"); }
+                auto* volume = context->GetValuePtrByPropertyNameInChain<float>(L"VolumeMultiplier");
+                auto* pitch = context->GetValuePtrByPropertyNameInChain<float>(L"PitchMultiplier");
+                auto** falloff = context->GetValuePtrByPropertyNameInChain<UObject*>(L"AttenuationSettings");
+                if (!world_sound(owner, *sound, at, volume ? *volume : 1, pitch ? *pitch : 1, falloff ? *falloff : nullptr)) return;
+            }
+        }
+        else note_part(I, context, c);
         c.run();                                             // arrives here once more, without script, and goes straight on
     }
     template <size_t... I> void install_switches(std::index_sequence<I...>)
@@ -801,7 +928,7 @@ namespace votvmp
     {
         g_on = false;
         g_actors.clear(); g_by_actor.clear(); g_husks.clear(); g_running.clear(); g_news.clear(); g_layouts.clear();
-        g_echoes.clear(); g_discard.clear(); g_often.clear(); g_own = {}; g_visitor = false;
+        g_echoes.clear(); g_discard.clear(); g_often.clear(); g_heard.clear(); g_sounding.clear(); g_habits.clear(); g_world_sounds = false; g_own = {}; g_visitor = false;
         g_quiet.clear(); g_forward.clear(); g_idle_class.clear(); g_idle_names.clear(); g_taken.clear();
         g_aware.clear(); g_aware_class.clear(); g_crowd.clear(); g_lots.clear(); g_looker_names.clear(); g_looker_class.clear(); g_trigger.clear(); g_deflect = g_bypass = false;
     }
@@ -820,7 +947,7 @@ namespace votvmp
     }
     void stage_end_play(UObject* actor)
     {
-        g_echoes.erase(actor); g_missed.erase(actor);
+        g_echoes.erase(actor); g_missed.erase(actor); g_sounding.erase(actor); g_habits.erase(actor);
         std::erase(g_discard, actor);
         // A level that is being left takes the figures with it. What looks for a player in the next one would be sent to where
         // one of them had been in memory, and a trace from nowhere never ends.
@@ -853,6 +980,15 @@ namespace votvmp
             return;
         }
         if (object == g_dying) { stack.Code() = g_nothing; return; }
+        // A slot that takes a drive in makes this copy's player let go of it. When another player put it in, whatever this one
+        // holds is something else and stays in the hands.
+        if (fn->GetNamePrivate() == g_name_drop && is_player(object))
+            if (UObject* by = acting(); by && by != object)
+            {
+                auto** in = by->GetValuePtrByPropertyNameInChain<UObject*>(L"drive");
+                auto** held = object->GetValuePtrByPropertyNameInChain<UObject*>(L"grabbing_actor");
+                if (in && *in && held && *held != *in) { stack.Code() = g_nothing; return; }
+            }
         // An echo reaches nothing but this copy's own player.
         if (!g_echoes.empty() && !g_echoes.count(object) && !is_player(object) && prop_of(object, L"RootComponent"))
             if (UObject* by = acting(); by && g_echoes.count(by)) { stack.Code() = g_nothing; return; }
@@ -874,6 +1010,8 @@ namespace votvmp
             return;
         }
         if (!g_idle_names.empty() && idle_class(class_of(object)) && !quiet_function(fn)) { stack.Code() = g_nothing; return; }
+        if (g_world_sounds && !g_running.empty() && is_player(g_running.back().object) && is_use(static_cast<UFunction*>(fn)) && in_the_world(object))
+            keeps_busy(object, g_running.back().object, std::chrono::seconds(3));
         // An actor of the level is started by something on the stage: from now on it performs too.
         if (!g_running.empty() && g_running.back().object != object && trigger_function(fn))
         {
@@ -922,6 +1060,7 @@ namespace votvmp
             if (on) { install_cues(std::make_index_sequence<std::size(g_cues)>()); install_switches(std::make_index_sequence<std::size(g_switches)>()); }
             g_thread = GetCurrentThreadId();
             g_on = on;
+            if (on) g_name_drop = FName(L"dropGrabObject", FNAME_Add);
             return 0;
         });
         // VotVMPStage_Role(keeper, "class,class")     this copy's part changes while everything on the stage goes on; functions
@@ -932,6 +1071,29 @@ namespace votvmp
             g_idle_names.clear(); g_idle_class.clear(); g_taken.clear();
             for (size_t a = 0; a < all.size();) { size_t b = all.find(L',', a); if (b == std::wstring::npos) b = all.size(); g_idle_names.push_back(all.substr(a, b - a)); a = b + 1; }
             return 0;
+        });
+        // VotVMPStage_WorldSounds(on, "function,function" through which a player uses a thing)     report the sounds of things this copy's player uses ("sound late asset x y z volume pitch falloff")
+        lua.register_function("VotVMPStage_WorldSounds", [](const Lua& l) -> int { g_world_sounds = l.get_bool(); 
+            const std::wstring all = to_wide(l.get_string());
+            g_uses.clear(); g_heard.clear(); g_sounding.clear(); g_habits.clear();
+            for (size_t a = 0; a < all.size();) { size_t b = all.find(L',', a); if (b == std::wstring::npos) b = all.size(); g_uses.emplace_back(all.substr(a, b - a).c_str(), FNAME_Add); a = b + 1; }
+            return 0; });
+        // VotVMPStage_Sounding(actor address, player address, ms)     this player keeps that thing busy for so long
+        lua.register_function("VotVMPStage_Sounding", [](const Lua& l) -> int {
+            auto* a = reinterpret_cast<UObject*>(l.get_integer());
+            auto* p = reinterpret_cast<UObject*>(l.get_integer());
+            const std::chrono::milliseconds ms(l.get_integer());
+            if (a && p) keeps_busy(a, p, ms);
+            return 0;
+        });
+        // VotVMPStage_Heard(asset, x, y, z, late) -> was it?     a sound another copy tells of; late: it came a moment after that player's doing
+        lua.register_function("VotVMPStage_Heard", [](const Lua& l) -> int {
+            const auto stem = stem_of(std::string(l.get_string()));
+            Vec at; at.x = static_cast<float>(l.get_number()); at.y = static_cast<float>(l.get_number()); at.z = static_cast<float>(l.get_number());
+            const bool was = heard(stem, at, l.get_bool() ? "so" : "s");
+            if (!was) hear(stem, at, 'r');
+            l.set_bool(was);
+            return 1;
         });
         // VotVMPStage_Lookers(nearest, by lot)     two lists of classes, "class,class": see shown_to()
         lua.register_function("VotVMPStage_Lookers", [](const Lua& l) -> int {
@@ -1203,7 +1365,7 @@ namespace votvmp
             Actor* t = arg(l);
             const std::wstring name = to_wide(l.get_string());
             const bool on = l.get_bool();
-            if (t) if (auto* p = CastField<FBoolProperty>(t->a->GetPropertyByNameInChain(name.c_str()))) p->SetPropertyValue(p->ContainerPtrToValuePtr<void>(t->a), on);
+            if (t) if (auto* p = CastField<FBoolProperty>(property(t->a, name))) p->SetPropertyValue(p->ContainerPtrToValuePtr<void>(t->a), on);
             return 0;
         });
         // VotVMPStage_Call(h, function, params, visitor) -> ok  params as reported by "call"; @player is this copy's player.
@@ -1225,7 +1387,7 @@ namespace votvmp
                         auto v = params.substr(e + 1, b - e - 1);
                         if (v == L"@player") { if (auto* op = CastField<FObjectProperty>(p)) if (UObject* me = UObjectGlobals::FindFirstOf(L"mainPlayer_C")) if (me->IsA(op->GetPropertyClass())) c.set(p->GetName().c_str(), me); }
                         else if (starts(v, L"@level ")) { if (auto* op = CastField<FObjectProperty>(p)) if (UObject* o = default_object(v.c_str() + 7); o && o->IsA(op->GetPropertyClass())) c.set(p->GetName().c_str(), o); }
-                        else if (!CastField<FObjectProperty>(p)) p->ImportText(v.c_str(), p->ContainerPtrToValuePtr<void>(c.data()), 0, nullptr, nullptr);
+                        else if (!CastField<FObjectProperty>(p)) from_text(p, p->ContainerPtrToValuePtr<void>(c.data()), std::wstring(v));
                     }
                 a = b + 1;
             }

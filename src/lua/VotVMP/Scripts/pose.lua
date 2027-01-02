@@ -32,6 +32,16 @@ local function turned(x, y, z, w, v)                -- v turned by a quaternion
   local tx, ty, tz = 2 * (y * v[3] - z * v[2]), 2 * (z * v[1] - x * v[3]), 2 * (x * v[2] - y * v[1])
   return { v[1] + w * tx + y * tz - z * ty, v[2] + w * ty + z * tx - x * tz, v[3] + w * tz + x * ty - y * tx }
 end
+-- v, a direction in the world, as seen from something that lies like p; and where q ends up when what it lies on goes from a to b.
+function M.seen_from(p, v) local x, y, z, w = M.quat(p); return turned(-x, -y, -z, w, v) end
+function M.moved_along(a, b, q)
+  local v = M.seen_from(a, { q[1] - a[1], q[2] - a[2], q[3] - a[3] })
+  local x, y, z, w = M.quat(b)
+  v = turned(x, y, z, w, v)
+  local ax, ay, az, aw = M.quat(a)
+  local qx, qy, qz, qw = mul(-ax, -ay, -az, aw, M.quat(q))
+  return { b[1] + v[1], b[2] + v[2], b[3] + v[3], M.rotator(mul(x, y, z, w, qx, qy, qz, qw)) }
+end
 function M.point(r, v) local x, y, z, w = q3(r); return turned(x, y, z, w, v) end
 -- How something long lies in the fist of a hanging arm: its working end ahead and a little up. The hand is at the
 -- origin, so the working end is the one that reaches further from it. turn = how the holder sees it: decides how it is

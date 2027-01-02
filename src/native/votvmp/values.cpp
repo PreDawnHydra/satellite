@@ -8,13 +8,11 @@ namespace
 {
     std::string text_of(FProperty* p, void* at)
     {
-        FString s;
-        p->ExportTextItem(s, at, nullptr, nullptr, 0, nullptr);
-        return *s ? to_utf8(*s) : "";
+        return to_utf8(to_text(p, at));
     }
     bool from_text(FProperty* p, void* at, const std::string& text)
     {
-        return p->ImportText(to_wide(text).c_str(), at, 0, nullptr, nullptr) != nullptr;
+        return from_text(p, at, to_wide(text));
     }
     std::vector<std::string> split(const std::string& s)
     {
@@ -76,7 +74,7 @@ namespace votvmp
         lua.register_function("VotVMPValue_Get", [](const Lua& l) -> int {
             UObject* o = object_arg(l);
             std::wstring name = to_wide(l.get_string());
-            FProperty* p = o ? o->GetPropertyByNameInChain(name.c_str()) : nullptr;
+            FProperty* p = property(o, name);
             if (!p) return 0;
             void* at = p->ContainerPtrToValuePtr<void>(o);
             std::string out;
@@ -103,23 +101,16 @@ namespace votvmp
             std::wstring name = to_wide(l.get_string());
             const char* data = l.get_string().data();
             std::string text(data, static_cast<size_t>(l.get_integer()));
-            FProperty* p = o ? o->GetPropertyByNameInChain(name.c_str()) : nullptr;
+            FProperty* p = property(o, name);
             bool ok = p != nullptr;
             void* at = p ? p->ContainerPtrToValuePtr<void>(o) : nullptr;
             if (!p) {}
             else if (CastField<FArrayProperty>(p))
             {
-                // the engine reads a list as "(a,b)"; "()" leaves it as it was, so an empty one is emptied by hand
+                // the engine reads a list as "(a,b)"
                 std::string all;
                 for (auto& e : split(text)) all += (all.empty() ? "" : ",") + e;
-                if (all.empty())
-                {
-                    auto* arr = reinterpret_cast<TArray<uint8_t>*>(at);
-                    FProperty* inner = static_cast<FArrayProperty*>(p)->GetInner();
-                    for (int32 i = 0; i < arr->Num(); ++i) inner->DestroyValue(reinterpret_cast<uint8_t*>(arr->GetData()) + static_cast<size_t>(i) * inner->GetSize());
-                    *(reinterpret_cast<int32*>(at) + 2) = 0;        // Num, right after the data pointer
-                }
-                else ok = from_text(p, at, "(" + all + ")");
+                ok = from_text(p, at, "(" + all + ")");
             }
             else if (auto* s = CastField<FStructProperty>(p))
             {

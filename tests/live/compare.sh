@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # compare.sh <copy> <copy>... : are the objects identical on these running copies? Positions to 0.02 cm.
 source "$(dirname "$0")/lib.sh"
-for c in "$@"; do lua "$c" 3 < tests/live/state.lua > "/tmp/votvmp_state_$c.txt" & done; wait
+for c in "$@"; do lua "$c" ${WAIT:-3} < tests/live/state.lua > "/tmp/votvmp_state_$c.txt" & done; wait
 python3 - "$@" <<'P'
 import sys,re
 from math import sin,cos,radians,acos,degrees
@@ -16,9 +16,10 @@ def load(c):
             _,i,cl,rest=l.split(' ',3); key,rest=rest.split(' ',1); d[i]=(cl,key,rest.strip())
         elif l.startswith('SUM'): s=l.strip()
     return d,s
-copies=sys.argv[1:]; ref,s=load(copies[0]); print(copies[0],s); bad=0; mp=ma=0; mi=''
+copies=sys.argv[1:]; ref,s=load(copies[0]); print(copies[0],s); (len(ref) or sys.exit('NO ANSWER from '+copies[0])); bad=0; mp=ma=0; mi=''
 for c in copies[1:]:
     d,s=load(c); print(c,s)
+    if not d: sys.exit('NO ANSWER from '+c)
     for i in sorted(set(ref)|set(d),key=int):
         a,b=ref.get(i),d.get(i)
         if not a or not b: bad+=1; print('  object',i,'only on',copies[0] if a else c,a or b); continue

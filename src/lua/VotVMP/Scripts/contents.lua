@@ -4,9 +4,10 @@
 -- An item is known by the unique key the game saves it under. Pure text work, tested offline.
 local M = {}
 
--- { { key =, text = }, ... } or nil when the text is not a contents list
+-- { { key =, text = }, ... } or nil when the text is not a contents list, and how many blank items were left out
 function M.parse(text)
-  if text == "" or text == "()" then return {} end
+  if text == "" or text == "()" then return {}, 0 end
+  local blanks = 0
   local field, start = text:match("^%(([%w_]+)=%(()")
   if not field then return nil end
   local items, depth, from, pos = {}, 0, nil, start
@@ -25,13 +26,15 @@ function M.parse(text)
       if depth == 0 then from = at end
       depth = depth + 1
     else
-      if depth == 0 then return at == #text - 1 and items or nil end      -- the end of the list
+      if depth == 0 then if at == #text - 1 then return items, blanks end return nil end      -- the end of the list
       depth = depth - 1
       if depth == 0 then
         local item = text:sub(from, at)
+        if item == "()" then blanks = blanks + 1; goto blank end                                -- nothing at all, left behind by "no items" (see build)
         local key = item:match('key_64_%x+="([^"]*)"') or item:match("key_64_%x+=([^,%)]+)") or ""
         if key == "" or key == "None" then key = "=" .. item end           -- nameless: known by all it is
         items[#items + 1] = { key = key:lower(), text = item }
+        ::blank::
       end
     end
     pos = at + 1
@@ -39,6 +42,7 @@ function M.parse(text)
 end
 
 function M.build(field, items)
+  if #items == 0 then return "()" end                      -- the engine reads "field=()" as one blank item
   local t = {}
   for i, it in ipairs(items) do t[i] = it.text end
   return "(" .. field .. "=(" .. table.concat(t, ",") .. "))"

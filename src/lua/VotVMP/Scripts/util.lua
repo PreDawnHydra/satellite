@@ -42,6 +42,7 @@ function U.now_ms()
   return math.floor(os.clock() * 1000)
 end
 
+function U.clamp(x, a, b) return math.max(a, math.min(b, x)) end
 function U.lerp(a, b, t) return a + (b - a) * t end
 
 function U.lerp_angle(a, b, t)

@@ -8,6 +8,8 @@
 --     without physics ("follow"). An object nobody touches is at "rest": asleep, at one agreed pose, everywhere.
 --   * Whoever grabs or bumps into a resting object takes it over at once, tells the host, and gives it back with
 --     its final pose when it lies still. A grab beats a bump; between equals the host's order decides.
+--   * What lies on or in something that is being moved belongs to whoever moves that, unless somebody holds it. Simulated by
+--     two copies, the load and what carries it would grind through each other.
 --   * An object at rest that moves on a copy where the local player has nothing to do with it is put back.
 --   * Objects appear and disappear once, on the host's word. Taking one that somebody else already took is undone.
 --   * Everything except movement in progress is sent reliably and in order. A rolling digest and a local audit
@@ -20,14 +22,19 @@
 --   wake(h)   (it is in somebody's hands: moves at once)
 --   unsettled(h) -> true while the game is still setting the new object up
 --   pose(h)  sim(h)  set_pose(h, pose)  set_sim(h, on)  sleep(h)  set_vel(h, v, w)
+--   settles(h) -> does the game itself hold it where it lies, now or as soon as it sleeps
+--   bears(h) -> nil: nothing that holds things by itself; otherwise whether it holds something just now (a loaded trash cart)
 --   follow(h, on)   on: no physics and no pushing of other objects while it is moved along; off: as it was
 --   box(h) -> contents text of a container, or nil (not a container, or not set up yet)   set_box(h, text)
 --   carried_box(key) -> items in a container the player carries or wears, or nil   set_carried_box(key, items)
 --   unpack_item(text) -> handle    puts an item from a container list on the floor next to the player
+--   turns(class) -> does such a thing turn into another one when it touches something   calm(h, on)  keeps it from doing so
 --   data(h) -> text, contents   spawn(class, data, contents, pose) -> handle or nil   destroy(h)
 --   player() -> {x, y, z} or nil   held() -> { [handle] = true }   drop_held()
---   looked_at() -> handle of what the local player looks at, or nil
+--   looked_at() -> handle of what the local player looks at, or nil, and whether the game lets the player take it
+--   look_again()   has the game ask once more whether it can be taken
 --   box_at(h) -> pose where a container is used, or nil: where it is
+--   size(h) -> { middle x, y, z, half length, width, height } of its body, seen from the thing itself, or nil
 --   owns(key) -> is it in the local player's inventory   untake(key) -> bool, takes it out again
 local O = require("object_proto")
 local Pose = require("pose")
@@ -36,24 +43,35 @@ local Box = require("contents")
 local C = {
   DELAY = 100,              -- how far in the past others' movement is shown, ms
   SEND_MS = 50,
-  BACKS = 4, BACK_MS = 3000, STILL_NEAR = 700,      -- put back this often within this time: held still until a player is this close
+  BACKS = 4, BACK_MS = 10000,           -- put back this often within this time: held still until somebody is about to touch it
+  TOUCH = 150, TOUCH_GRAB = 250,        -- that is: a player walks this close, or something in somebody's hands comes this close
   WAKE_MS = 200,            -- what is in somebody's hands is kept awake
   EPS_CM = 0.5, EPS_DEG = 0.5,          -- a resting object is out of place beyond this
   FINE_CM = 0.01, FINE_DEG = 0.02,      -- smaller creep than EPS but more than this is quietly undone
   STILL_CM = 0.3, STILL_DEG = 0.3, STILL_MS = 400,   -- less movement than this for this long is "lying still"
-  ROCK_CM = 6, ROCK_DEG = 10, ROCK_MS = 5000,       -- rocking on the spot this long also counts as lying still
+  ROCK_CM = 15, ROCK_DEG = 20, ROCK_MS = 5000,       -- rocking on the spot this long also counts as lying still
+  TUMBLE_MS = 12000,        -- so does turning in any direction without leaving the spot, a paper on a heap for example
+  ROCK_AGAIN = 15000,       -- and if it starts again by itself within this time, it is held still
   BLAME = 350,              -- something handled by another player this close is why an object at rest lost its hold
+  BOX_ASK_MS = 3000,        -- the contents of one container are asked for this often at most when they turn out different here
+  ASK_MS = 250,             -- what is looked at and can be taken again: the game is told this often at most
   BRACE_MS = 1500,          -- and it is held still for this long, or until the other player is done there
   LOOSE_MS = 10000,         -- what jumps this soon after it got its weight back, touched by nobody, lay a hair too deep in something
   AROUND = 250, AROUND_MS = 200, AROUND_REST = 450,      -- what lies this close to a thing others move is held still; looked for this often
   REACH = 400,              -- the local player can have bumped an object whose origin is this close
   CHAIN = 500, CHAIN_MS = 500,          -- so can an object this copy is moving
+  TURN_CM = 150,            -- a thing that vanishes while another appears this close to it has turned into that one
+  TURNS = 6, TURN_MS = 4000,            -- this often in the same place, each time within TURN_MS: it goes on forever and is stopped
   SPAWN_REACH = 1500,       -- new objects this close to the local player are taken to be the player's doing
   SETTLE_FRAMES = 2,        -- frames before a new object's saved state can be read
   JOIN_SLICE = 400,         -- objects put in place per frame after joining
   BUCKETS = 16, DIGEST_MS = 2000,
   AUDIT = 8,               -- resting objects checked per frame
   LIST_CHUNK = 400,
+  CARRY_SIDE = 25, CARRY_OVER = 100,    -- what is at least twice this long and wide can carry; things this far above its top count as its load
+  CARRY_MS = 250,           -- a load others still have is asked for this often
+  HEAP_SPEED = 150,         -- what others move slower than this beside something of ours has landed: one copy moves the whole heap
+  PAUSE_MS = 100,           -- a frame longer than this is the game standing still
   TIE_MS = 1500,            -- how long after a take somebody who was in fact earlier can still win it
   BOX_REACH = 700,          -- containers this close are watched for changes by the local player, one per frame
   BOX_FAR = 6,              -- and every this many frames one of all containers, to catch anything else
@@ -72,7 +90,7 @@ function Core.new(cfg)
     buckets = buckets, squares = {}, boxes = {}, box_no = 0, ops = {}, frame = 0,
     host = cfg.host, me = cfg.me, w = cfg.world, tx = cfg.send, half_rtt = cfg.half_rtt or function() return 0 end, log = cfg.log or function() end,
     by_id = {}, by_h = {}, active = {}, count = 0,
-    still = {}, fresh = {}, next_id = 1, next_tmp = 1, tmp = {}, limbo = {},
+    still = {}, fresh = {}, born = {}, was = {}, at = {}, next_id = 1, next_tmp = 1, tmp = {}, limbo = {},
     belongings = false,                             -- set when the local player's belongings changed; the owner clears it
     ready = cfg.host or false, peers = {},          -- host: player id -> true once it asked for the list
     clocks = {}, last_send = -math.huge, last_digest = -math.huge, bucket = 0, audit_key = nil,
@@ -107,12 +125,29 @@ end
 
 function Core:put_on_map(o) map_in(self, o) end
 
+-- Trash that lies against a cart becomes a pile, touches the cart, comes loose, lands, becomes a pile ... without end and
+-- with a noise each time. After a few rounds the loose piece stays one, until somebody takes it.
+local function restless(self, o)
+  local w, p, now = self.w, o.cur or o.pose, self.now or 0
+  if not self.ready and not self.host or not p or not w.turns or not w.turns(o.class) then return end
+  self.turning = self.turning or {}
+  local spot
+  for i = #self.turning, 1, -1 do
+    local t = self.turning[i]
+    if now - t.at > C.TURN_MS then table.remove(self.turning, i)
+    elseif Pose.dist2(t.p, p) < C.TURN_CM ^ 2 then spot = t end
+  end
+  if not spot then self.turning[#self.turning + 1] = { p = p, at = now, n = 1 }; return end
+  spot.p, spot.at, spot.n = p, now, spot.n + 1
+  if spot.n >= C.TURNS and o.h then o.calm = true; w.calm(o.h, true) end
+end
 local function add(self, o)
   map_in(self, o)
   self.by_id[o.id] = o
   self.buckets[bucket_of(o.id)][o.id] = o
   if o.h then self.by_h[o.h] = o end
   self.count = self.count + 1
+  restless(self, o)
   if self.on_add then self.on_add(o) end
 end
 local function drop(self, o)
@@ -129,11 +164,12 @@ end
 -- Containers. o.items = the contents all copies agree on, as far as this copy knows.
 local function read_box(self, o)
   local text = o.h and self.w.box(o.h)
-  return text and Box.parse(text)
+  if text then return Box.parse(text) end
 end
 local function box_changed(o, items) o.items, o.box = items, Box.sum(items) end
 local function watch_box(self, o)
-  local items = read_box(self, o)
+  local items, blanks = read_box(self, o)
+  if items and blanks > 0 then self.w.set_box(o.h, items) end          -- older versions left blank items behind
   if items then self.boxes[o.id] = o; box_changed(o, items) end
 end
 
@@ -157,26 +193,48 @@ end
 -- The three states an object can be in on this copy
 
 -- A pile that finds no rest here (it lies a hair differently than where it was sorted out) would be put back again and
--- again. What keeps coming back is held still, as long as nobody is near who could touch it.
+-- again, and can be heard all the time. What keeps coming back is held still until somebody is about to touch it.
 local function loosen(self, o)
   if not o.held_still then return end
   o.held_still, o.braced, o.around, o.quiet, o.loosed = nil, nil, nil, nil, self.now or 0; self.still[o.id] = nil
   if o.h then self.w.set_sim(o.h, o.sim) end
 end
+-- Takes its weight, so that it stays where it is. -> false where the game holds it by itself: what sleeps in a trash cart is fastened to
+-- it. Without weight it would not be, and lie loose in the cart when that is pushed. Nor is a loaded cart held: without weight, what is
+-- in it can be picked out of it one by one, and the game does not notice that it is gone.
+local function bears(self, o)
+  if o.bears == nil and self.w.bears then o.bears = self.w.bears(o.h) ~= nil end
+  return o.bears and self.w.bears(o.h)
+end
+local function freeze(self, o)
+  if self.w.settles and self.w.settles(o.h) or bears(self, o) then self.w.set_sim(o.h, o.sim); self.w.sleep(o.h); return false end
+  o.held_still, self.still[o.id] = true, o
+  self.w.set_sim(o.h, false)
+  return true
+end
 local function hold_still(self, o, now)
   if not o.backs or o.backs == 0 or now - o.back_at > C.BACK_MS then o.backs, o.back_at = 0, now end
   o.backs = o.backs + 1
   if o.backs >= C.BACKS and o.sim and not o.held_still and o.h ~= self.looking then
-    o.backs, o.held_still = 0, true; self.still[o.id] = o
-    self.w.set_sim(o.h, false)
+    o.backs = 0
+    freeze(self, o)
   end
 end
 
-local causes
+local causes, carrier
+-- Is somebody here about to touch what is held still, or does something that could hold it up or push it come or go?
+-- (really = looking at it does not count)
+local function touched(self, o, now, really)
+  if not really and o.h == self.looking or self.w.held()[o.h] then return true end
+  if self.player and self.walked and now - self.walked < C.CHAIN_MS and near(self.player, o.pose, C.TOUCH) then return true end
+  for _, m in pairs(self.active) do
+    if m ~= o and (m.grab or m.owner_grab) and near(m.cur or m.pose, o.pose, C.TOUCH_GRAB) then return true end
+  end
+  return false
+end
 -- Others are moving things right here: without weight until they are done (see hold_around).
 local function hold_for_others(self, o)
-  o.held_still, o.braced, o.around, self.still[o.id] = true, self.now or 0, true, o
-  self.w.set_sim(o.h, false)
+  if freeze(self, o) then o.braced, o.around = self.now or 0, true end
 end
 local function others_busy(self, o)
   if not o.sim or not next(self.active) then return false end
@@ -199,11 +257,12 @@ end
 
 local function to_mine(self, o, now, grab)
   loosen(self, o)
-  if o.mode == "follow" then self.w.follow(o.h, false); self.w.set_sim(o.h, o.sim) end
+  if grab and o.calm then o.calm = nil; self.w.calm(o.h, false) end
+  if o.mode == "follow" then self.w.follow(o.h, false, true); self.w.set_sim(o.h, o.sim) end
   o.mode, o.grab, o.track, o.final = "mine", grab or false, nil, nil
   o.cur = o.cur or o.pose
   o.mark, o.moved_at, o.out = o.cur, now, true
-  o.spot, o.spot_at = o.cur, now
+  o.spot, o.spot_at, o.place, o.place_at = o.cur, now, o.cur, now
   self.active[o.id] = o
 end
 
@@ -307,6 +366,14 @@ local function host_remove(self, o, except)
   host_all(self, O.remove(o.id), except)
 end
 
+-- How fast others last moved it, or nil when too little is known.
+local function track_speed(o)
+  if not o.track or o.track.n < 2 then return nil end
+  local a, b = o.track[o.track.n - 1], o.track[o.track.n]
+  local dt = (b.t - a.t) / 1000
+  if dt > 0.005 and dt < 1 then return { (b.p[1] - a.p[1]) / dt, (b.p[2] - a.p[2]) / dt, (b.p[3] - a.p[3]) / dt } end
+end
+
 function Core:player_gone(id)
   self.peers[id] = nil
   self.clocks[id] = nil
@@ -320,12 +387,7 @@ function Core:player_gone(id)
   for _, o in pairs(self.by_id) do if o.owner == id then list[#list + 1] = o end end
   for _, o in ipairs(list) do
     -- the host carries on with whatever the player was moving, at the speed it last had
-    local v
-    if o.track and o.track.n >= 2 then
-      local a, b = o.track[o.track.n - 1], o.track[o.track.n]
-      local dt = (b.t - a.t) / 1000
-      if dt > 0.005 and dt < 1 then v = { (b.p[1] - a.p[1]) / dt, (b.p[2] - a.p[2]) / dt, (b.p[3] - a.p[3]) / dt } end
-    end
+    local v = track_speed(o)
     host_set_owner(self, o, 0)
     to_mine(self, o, self.now or 0)
     if v and v[1] ^ 2 + v[2] ^ 2 + v[3] ^ 2 < 3000 ^ 2 then self.w.set_vel(o.h, v, { 0, 0, 0 }) end
@@ -335,7 +397,7 @@ end
 ---------------------------------------------------------------------------------------------------------------
 -- Taking an object over (this copy starts simulating it)
 
-local function take(self, o, now, grab)
+local function take(self, o, now, grab, load)
   if grab then o.grab_at = now end
   if self.host then
     if o.mode == "follow" then return false end
@@ -344,7 +406,7 @@ local function take(self, o, now, grab)
     return true
   end
   o.await = (o.await or 0) + 1
-  self.tx(nil, O.claim(o.id, o.epoch, grab, now), true)
+  self.tx(nil, O.claim(o.id, o.epoch, grab, now, load), true)
   o.epoch, o.owner = (o.epoch + 1) & 0xFFFF, self.me
   if o.mode ~= "mine" then to_mine(self, o, now, grab) else o.grab = grab or o.grab end
   return true
@@ -369,6 +431,8 @@ end
 function causes(self, o, now, touched_only)
   if not touched_only and o.h and o.h == self.looking then return 0, 1e18 end
   local mine, any = 1e18, 1e18
+  local on = carrier(self, o, o.pose)
+  if on then if on.mode == "mine" then return 0, 1e18 end any = 0 end
   for _, m in pairs(self.active) do
     if m ~= o then
       local d = Pose.dist2(m.cur or m.pose, o.pose)
@@ -404,6 +468,52 @@ local function hold_around(self, o, now)
     end
   end end
 end
+-- Things on the move that can carry others: a table on wheels, a crate without a lid. Looked up once per step.
+local function carriers_step(self, now)
+  local list = {}
+  for _, m in pairs(self.active) do
+    if m.h and m.size == nil then
+      local b = self.w.size and self.w.size(m.h)
+      m.size = b and b[4] >= C.CARRY_SIDE and b[5] >= C.CARRY_SIDE and b or false
+    end
+    if m.size and not m.final then
+      list[#list + 1] = m
+      local past = m.past
+      if not past then past = {}; m.past = past end
+      past[#past + 1] = { now, m.cur or m.pose }
+      while past[2] and past[2][1] < now - 1000 do table.remove(past, 1) end
+    end
+  end
+  self.carriers = list
+end
+local function aboard(m, at, p)
+  local b = m.size
+  local dx, dy, dz = p[1] - at[1], p[2] - at[2], p[3] - at[3]
+  local reach = b[4] + b[5] + b[6] + math.abs(b[1]) + math.abs(b[2]) + math.abs(b[3]) + C.CARRY_OVER
+  if dx * dx + dy * dy + dz * dz > reach * reach then return false end
+  local v = Pose.seen_from(at, { dx, dy, dz })
+  local z = v[3] - b[3]
+  return math.abs(v[1] - b[1]) < b[4] and math.abs(v[2] - b[2]) < b[5] and z > -b[6] and z < b[6] + C.CARRY_OVER
+end
+-- What carries this one just now, if anything does. One that somebody here or elsewhere has in hand comes first.
+function carrier(self, o, p)
+  local best
+  for _, m in ipairs(self.carriers or {}) do
+    if m ~= o and (not o.size or o.size[4] * o.size[5] < m.size[4] * m.size[5]) and aboard(m, m.cur or m.pose, p) and (not best or m.grab) then best = m end
+  end
+  return best
+end
+local function speed_of(m)
+  local past = m.past or {}
+  local b = past[#past]
+  for i = #past - 1, 1, -1 do
+    local a = past[i]
+    local dt = (b[1] - a[1]) / 1000
+    if dt >= 0.08 then return { (b[2][1] - a[2][1]) / dt, (b[2][2] - a[2][2]) / dt, (b[2][3] - a[2][3]) / dt } end
+  end
+  return { 0, 0, 0 }
+end
+
 -- Lifts on their way. What is on one belongs to the copy that runs it (features/lifts.lua); the others wait for its word.
 local function on_lift(self, o, pose)
   for _, l in ipairs(self.lifts or {}) do
@@ -424,6 +534,61 @@ local function board(self, now)
   self.boarded = starts
   if starts then for _, o in pairs(self.active) do if o.mode == "follow" and on_lift(self, o) then self.lift_foreign = true; break end end end
 end
+-- What others have put on what we move, and let go of: ours from now on.
+local function take_load(self, now)
+  if #self.carriers == 0 then return end
+  local list = {}
+  for _, o in pairs(self.active) do
+    if o.mode == "follow" and not o.owner_grab and o.h and o.source ~= self.me and (not o.carry_at or now - o.carry_at >= C.CARRY_MS) then
+      -- It is shown where it was a moment ago, on a table that was elsewhere then: compared with where the table was.
+      local back = now - 2 * (self.half_rtt(o.source) + C.DELAY)
+      for _, m in ipairs(self.carriers) do
+        if m.mode == "mine" and m ~= o and now - m.moved_at < C.CHAIN_MS and not (o.size and o.size[4] * o.size[5] >= m.size[4] * m.size[5]) then
+          local was = m.past[1][2]
+          for _, e in ipairs(m.past) do if e[1] > back then break end was = e[2] end
+          if aboard(m, was, o.cur) then list[#list + 1] = { o, m, was }; break end
+        end
+      end
+    end
+  end
+  for _, e in ipairs(list) do
+    local o, m, was = e[1], e[2], e[3]
+    o.carry_at = now
+    local p = Pose.moved_along(was, m.cur, o.cur)
+    if self.host then host_set_owner(self, o, 0); to_mine(self, o, now) else take(self, o, now, false, true) end
+    o.cur = p
+    self.w.set_pose(o.h, p)
+    self.w.set_vel(o.h, speed_of(m), { 0, 0, 0 })
+  end
+end
+-- Things of two players in one heap: each copy holds still what lies beside the other's, both heaps hang on each other, and nothing of
+-- it comes to rest with its weight on. So one of them moves all of it, the one with the lower number. What somebody has in hand stays
+-- theirs, what still flies is left alone until it is down, and what lies on something on the move goes with that (take_load).
+local function take_heap(self, now)
+  local mine, list = nil, nil
+  for _, m in pairs(self.active) do
+    if m.mode == "mine" and not m.grab and not m.size then mine = mine or {}; mine[#mine + 1] = m end
+  end
+  if not mine then return end
+  for _, o in pairs(self.active) do
+    if o.mode == "follow" and not o.owner_grab and not o.final and not o.size and o.h and o.source and o.source > self.me
+        and (not o.carry_at or now - o.carry_at >= C.CARRY_MS) then
+      local v = track_speed(o)
+      local on = carrier(self, o, o.cur or o.pose)
+      if v and v[1] ^ 2 + v[2] ^ 2 + v[3] ^ 2 < C.HEAP_SPEED ^ 2 and not (on and on.mode == "follow") and not on_lift(self, o) then
+        for _, m in ipairs(mine) do
+          if near(m.cur, o.cur or o.pose, C.AROUND) then list = list or {}; list[#list + 1] = { o, v }; break end
+        end
+      end
+    end
+  end
+  for _, e in ipairs(list or {}) do
+    local o = e[1]
+    o.carry_at = now
+    if self.host then host_set_owner(self, o, 0); to_mine(self, o, now) else take(self, o, now, false, true) end
+    self.w.set_vel(o.h, e[2], { 0, 0, 0 })
+  end
+end
 local function displaced(self, o, pose, now)
   local lift = on_lift(self, o, pose)
   if lift then
@@ -436,15 +601,20 @@ local function displaced(self, o, pose, now)
     self.stats.put_back = self.stats.put_back + 1
     to_rest(self, o, o.pose)
     -- held at once: put back again and again it would keep its neighbours moving, on this copy and through them on the others
-    if o.sim and not o.held_still and o.h ~= self.looking then o.held_still, o.braced, self.still[o.id] = true, now, o; self.w.set_sim(o.h, false) end
+    if o.sim and not o.held_still and o.h ~= self.looking and freeze(self, o) then o.braced = now end
   elseif o.sim and o.loosed and now - o.loosed < C.LOOSE_MS and mine > C.REACH ^ 2 then
     -- Let go on, it would drop through what it lies on. It stays as agreed until the local player touches something here.
     self.stats.put_back = self.stats.put_back + 1
     to_rest(self, o, o.pose)
     if o.h ~= self.looking then
-      if not o.held_still then o.held_still, self.still[o.id] = true, o; self.w.set_sim(o.h, false) end
-      o.braced, o.around, o.quiet = nil, nil, true
+      if o.held_still or freeze(self, o) then o.braced, o.around, o.quiet = nil, nil, true end
     end
+  elseif o.rocked and now - o.rocked < C.ROCK_AGAIN and o.sim and not touched(self, o, now, true) then
+    o.rocked = now
+    self.stats.put_back = self.stats.put_back + 1
+    to_rest(self, o, o.pose)
+    -- Looked at it stays free, so that it can be taken, and is only put back whenever it stirs.
+    if not o.held_still and o.h ~= self.looking then freeze(self, o) end
   elseif self.host then
     o.cur = pose
     to_mine(self, o, now)
@@ -460,6 +630,7 @@ local function displaced(self, o, pose, now)
 end
 
 local function settle(self, o, now)
+  o.rocked = now - o.moved_at < C.STILL_MS and now or nil            -- it was still moving: stopped, not come to rest
   local pose = self.w.pose(o.h) or o.cur
   o.sim = self.w.sim(o.h)
   if self.host then
@@ -485,8 +656,8 @@ local function put_away(self, key)                          -- did it go into a 
   end
   return false
 end
-local function gone(self, h, now)
-  self.fresh[h] = nil
+local function gone(self, h, now, turned)
+  self.fresh[h], self.born[h], self.was[h], self.at[h] = nil, nil, nil, nil
   local t = self.tmp[h]
   if t then                                                  -- asked for an id, gone before the answer
     t.h, self.tmp[h] = nil, nil
@@ -504,7 +675,7 @@ local function gone(self, h, now)
   end
   local pose = o.cur or o.pose
   drop(self, o)
-  if o.mode == "mine" or near(self.player, pose, C.REACH) or self.w.owns(o.key) or put_away(self, o.key) then
+  if turned or o.mode == "mine" or near(self.player, pose, C.REACH) or self.w.owns(o.key) or put_away(self, o.key) then
     self.gone_ids = self.gone_ids or {}
     self.gone_ids[o.id] = o
     self.tx(nil, O.remove_req(o.id, now), true)
@@ -534,7 +705,11 @@ local function check_box(self, o)
     self.belongings = true
     self.tx(nil, O.box_op(o.id, self.box_no, out, into), true)
   else
-    self.stats.repaired = self.stats.repaired + 1            -- not this player's doing
+    -- Not this player's doing. Asked for now and then only: should the answer not put it right, this comes again with every answer.
+    local now = self.now or 0
+    if o.box_asked and now - o.box_asked < C.BOX_ASK_MS then return end
+    o.box_asked = now
+    self.stats.repaired = self.stats.repaired + 1
     self.tx(nil, O.box_req(o.id), true)
   end
 end
@@ -560,6 +735,8 @@ local function boxes_step(self)
 end
 
 local function appeared(self, h, now)
+  local born, was = self.born[h], self.was[h]
+  self.born[h], self.was[h] = nil, nil
   local d = self.w.describe(h)
   if not d then return end
   if d.fixed and not self.host then                          -- part of something that just came: the host names it
@@ -576,7 +753,7 @@ local function appeared(self, h, now)
     if self.w.held()[h] then o.owner, o.owner_grab = self.me, true end
     host_all(self, spawn_bytes(self, o))
     to_mine(self, o, now, o.owner_grab)
-  elseif not self.player or near(self.player, pose, C.SPAWN_REACH) or self.w.held()[h] then
+  elseif not self.player or born or near(self.player, pose, C.SPAWN_REACH) or self.w.held()[h] then
     local t = { tmp = self.next_tmp, h = h, class = d.class, key = d.key or "" }
     self.next_tmp = self.next_tmp + 1
     self.tmp[h] = t
@@ -585,7 +762,7 @@ local function appeared(self, h, now)
     local data, contents = self.w.data(h)
     t.items = contents and Box.parse(contents)
     self.belongings = true
-    self.tx(nil, O.spawn_req({ tmp = t.tmp, prev = self.limbo[t.key:lower()], sim = self.w.sim(h), pose = pose, class = d.class, data = data or "", contents = contents }), true)
+    self.tx(nil, O.spawn_req({ tmp = t.tmp, prev = self.limbo[t.key:lower()] or was and was.tmp, was = was and was.id, sim = self.w.sim(h), pose = pose, class = d.class, data = data or "", contents = contents }), true)
   else
     self.w.destroy(h)                                       -- only the host's world makes things on its own
   end
@@ -613,12 +790,40 @@ end
 
 -- What the local game made or removed since the last look. Also done before every message is handled, so that a
 -- message is never judged against a world that has already moved on.
+-- Whose doing a new thing is shows in where it is first seen: once the game has finished making it, it may have flown far.
+local function ours(self, h)
+  local pose = self.player and self.w.pose(h)
+  if not pose then return false end
+  if near(self.player, pose, C.SPAWN_REACH) then return true end
+  for _, m in pairs(self.active) do if m.mode == "mine" and near(m.cur, pose, C.CHAIN) then return true end end      -- what we threw breaks
+  return false
+end
 local function intake(self, now)
   local events = self.w.events()
   if #events > 0 then self.player = self.w.player() end
+  local new = {}
   for _, e in ipairs(events) do
-    if e.kind == "gone" then gone(self, e.h, now)
-    elseif not self.by_h[e.h] then self.fresh[e.h] = 0 end
+    if e.kind == "gone" then
+      -- What appeared at the same moment in the same place is what it turned into. Every copy's game does that by itself:
+      -- the host has to hear what it was before, or there is one of it from every copy.
+      -- It may itself be so new that the host has not answered yet (tmp), or not even been asked (then: what that was made from).
+      local o, turned = self.by_h[e.h], false
+      local at = #new > 0 and not self.host and (o and (o.cur or o.pose) or self.at[e.h])
+      if at then
+        local was = o and { id = o.id } or self.tmp[e.h] and { tmp = self.tmp[e.h].tmp } or self.was[e.h]
+        for _, n in ipairs(new) do
+          if n.h ~= e.h and self.fresh[n.h] and near(n.pose, at, C.TURN_CM) then
+            self.was[n.h] = was
+            turned = turned or self.born[n.h] or false
+          end
+        end
+      end
+      gone(self, e.h, now, turned)
+    elseif not self.by_h[e.h] then
+      self.fresh[e.h] = 0; self.born[e.h] = ours(self, e.h) or nil
+      local pose = self.w.pose(e.h)
+      if pose and not self.host then new[#new + 1] = { h = e.h, pose = pose }; self.at[e.h] = pose end
+    end
   end
 end
 
@@ -678,7 +883,20 @@ local function digest_of(self, bucket)
   return n, sum
 end
 
+-- The game stood still (it does while it saves): nothing happened in that time, so the short waits here did not run on either.
+-- Otherwise everything that is held still around what others move would be let go at once.
+local function after_pause(self, now)
+  local gap = now - (self.last_update or now) - C.PAUSE_MS
+  if gap <= 0 then return end
+  for _, o in pairs(self.still) do if o.braced then o.braced = o.braced + gap end end
+  for _, o in pairs(self.active) do
+    if o.mode == "mine" then o.moved_at, o.spot_at, o.place_at = o.moved_at + gap, o.spot_at + gap, o.place_at + gap end
+  end
+  if self.walked then self.walked = self.walked + gap end
+end
+
 function Core:update(now)
+  after_pause(self, now)
   self.dt = math.max(1, math.min(100, now - (self.last_update or now)))
   self.last_update, self.now = now, now
   local w = self.w
@@ -687,7 +905,9 @@ function Core:update(now)
     if self.walk_from then self.walked = now end
     self.walk_from = self.player
   end
-  self.looking = w.looked_at and w.looked_at() or nil
+  local usable
+  self.looking, usable = nil, nil
+  if w.looked_at then self.looking, usable = w.looked_at() end
   intake(self, now)
   local moved = w.moved()
   if not self.ready then return end           -- a joiner that does not have the list yet leaves everything alone
@@ -708,6 +928,11 @@ function Core:update(now)
   -- A container of ours that is still being announced: what comes out of it has to wait for that.
   local wait = false
   for _, t in pairs(self.tmp) do if t.items then wait = true end end
+  if not self.host then
+    for h in pairs(self.at) do
+      if self.fresh[h] or self.tmp[h] then self.at[h] = w.pose(h) or self.at[h] else self.at[h] = nil end
+    end
+  end
   for h, n in pairs(self.fresh) do
     if wait and n >= C.SETTLE_FRAMES then goto next_fresh end
     if n >= C.SETTLE_FRAMES and (n > 120 or not w.unsettled(h)) then
@@ -718,6 +943,9 @@ function Core:update(now)
   end
 
   board(self, now)
+  carriers_step(self, now)
+  take_load(self, now)
+  take_heap(self, now)
   local held = w.held()
   for h in pairs(held) do
     local o = self.by_h[h]
@@ -737,6 +965,7 @@ function Core:update(now)
         o.cur, o.out = m.pose, true
         if Pose.differs(m.pose, o.mark, C.STILL_CM, C.STILL_DEG) then o.mark, o.moved_at = m.pose, now end
         if Pose.differs(m.pose, o.spot, C.ROCK_CM, C.ROCK_DEG) then o.spot, o.spot_at = m.pose, now end
+        if Pose.dist2(m.pose, o.place) > C.ROCK_CM ^ 2 then o.place, o.place_at = m.pose, now end
       elseif o.mode == "rest" and Pose.differs(m.pose, o.pose, C.EPS_CM, C.EPS_DEG) then displaced(self, o, m.pose, now) end
     end
   end
@@ -750,17 +979,24 @@ function Core:update(now)
       free = now - o.braced >= C.AROUND_REST
       if not free and (self.walked == now or o.h == self.looking) then local mine, any = causes(self, o, now); free = mine < any end
     elseif o.braced then free = now - o.braced >= C.BRACE_MS or o.h == self.looking or near(self.player, o.pose, C.REACH) and self.walked == now
-    else free = near(self.player, o.pose, C.STILL_NEAR) end
+    else free = touched(self, o, now) end
+    free = free or bears(self, o)                                  -- something has been put into it since
     if free then loosen(self, o); w.sleep(o.h) end
+  end
+  -- The game asks a thing whether it can be taken when the eye falls on it, and keeps the answer until the eye leaves it. What had
+  -- no weight at that moment said no: asked again as soon as it has.
+  if self.looking and usable == false and now - (self.asked_at or -1e9) >= C.ASK_MS and w.sim(self.looking) then
+    self.asked_at = now; w.look_again()
   end
   for _, o in pairs(self.active) do
     if o.mode == "mine" then
       if o.grab and (not o.woken or now - o.woken >= C.WAKE_MS) then o.woken = now; w.wake(o.h) end
       if o.grab and not held[o.h] then
-        o.grab, o.moved_at, o.spot_at = false, now, now
+        o.grab, o.moved_at, o.spot_at, o.place_at = false, now, now, now
+        if not self.host then take(self, o, now, false) end      -- let go of: it may be somebody else's load now
         if self.host and o.owner == self.me then host_set_owner(self, o, 0) end
       end
-      if not o.grab and (now - o.moved_at >= C.STILL_MS or now - o.spot_at >= C.ROCK_MS) and not (self.lifts and self.lifts[1] and on_lift(self, o)) then done[#done + 1] = o end
+      if not o.grab and (now - o.moved_at >= C.STILL_MS or now - o.spot_at >= C.ROCK_MS or now - o.place_at >= C.TUMBLE_MS) and not (self.lifts and self.lifts[1] and on_lift(self, o)) then done[#done + 1] = o end
     else
       hold_around(self, o, now)
       local c = clock_of(self, o.source)
@@ -860,7 +1096,7 @@ host_on[O.CLAIM] = function(self, from, d, now)
   local o = self.by_id[m.id]
   if not o then self.tx(from, O.remove(m.id), true); return end
   local free = o.owner == 0 or o.owner == from
-    or (m.grab and not o.owner_grab and o.owner ~= self.me)       -- a grab takes over what was only bumped
+    or ((m.grab or m.load) and not o.owner_grab and o.owner ~= self.me)       -- a grab takes over what was only bumped
   local at = act_time(self, from, m.t, now)
   if not free and m.grab and o.owner_grab and o.grab_at and at < o.grab_at and now - o.grab_at < C.TIE_MS then
     free = true                                                -- both grabbed it, this one was first
@@ -873,7 +1109,7 @@ host_on[O.CLAIM] = function(self, from, d, now)
   end
   if o.mode == "rest" then o.cur = o.pose end
   if m.grab then o.grab_at = at end
-  host_set_owner(self, o, from, m.grab or (o.owner == from and o.owner_grab))
+  host_set_owner(self, o, from, m.grab)
   to_follow(self, o, from)
 end
 
@@ -1012,6 +1248,12 @@ host_on[O.SPAWN_REQ] = function(self, from, d, now)
     local old = self.by_id[made[e.prev] or 0]
     if not old or (old.owner ~= from and old.owner_grab) then self.tx(from, O.spawn_ack(e.tmp, 0, 0), true); return end
     host_taken(self, old, from, now)
+  end
+  -- made from something that is still there, or that somebody else has already turned into something
+  if e.was ~= 0 and (self.by_id[e.was] or self.taken_by[e.was] and self.taken_by[e.was] ~= from) then
+    self.stats.doubles = (self.stats.doubles or 0) + 1
+    self.tx(from, O.spawn_ack(e.tmp, 0, 0), true)
+    return
   end
   local h = self.w.spawn(e.class, e.data, e.contents, e.pose)
   local desc = h and self.w.describe(h)
@@ -1171,7 +1413,7 @@ client_on[O.SPAWN_ACK] = function(self, d, now)
   if not t then return end
   self.tmp_by[m.tmp] = nil
   if self.limbo[t.key:lower()] == m.tmp then self.limbo[t.key:lower()] = nil end
-  if t.h then self.tmp[t.h] = nil end
+  if t.h then self.tmp[t.h], self.at[t.h] = nil, nil end
   if m.id == 0 then
     self.log("the host refused a new object: %s", t.class)
     if t.h then self.w.destroy(t.h) elseif t.key ~= "" then self.w.untake(t.key) end
@@ -1272,7 +1514,7 @@ client_on[O.OWNER] = function(self, d, now)
     if o.await > 0 then return end                            -- a later claim of ours is still to be answered
     self.stats.denied = self.stats.denied + 1
   end
-  o.epoch, o.owner = m.epoch, m.owner
+  o.epoch, o.owner, o.owner_grab = m.epoch, m.owner, m.grab
   if not o.h then return end
   o.placing = nil
   if m.owner == self.me then
